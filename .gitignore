@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+hb_trace_*.jsonl
+_bench_strings*.txt
+~$*
+*.log
+.tmp_*
+tests_run.log
+
+# Local binaries and Harness Bench runtime files
+*.exe
+*.dll
+.harness-bench*
+harness-bench.exe
+hb-agent.exe
+
+# Local test assets and probe output
+/dice.png
+/img.png
+/weibo_hot_*.txt

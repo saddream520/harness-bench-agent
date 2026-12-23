@@ -1,0 +1,970 @@
+from __future__ import annotations
+
+import re
+import math
+from datetime import datetime
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+from .timeutil import extract_date_from_text, normalize_date
+from .webtools import WebClient, WebError, _clean_text, real_url
+
+PLATFORM_ALIASES = {
+    "zhihu": "zhihu",
+    "知乎": "zhihu",
+    "weibo": "weibo",
+    "微博": "weibo",
+    "weixin": "weixin",
+    "wechat": "weixin",
+    "微信": "weixin",
+    "公众号": "weixin",
+    "mp.weixin": "weixin",
+    "bilibili": "bilibili",
+    "b站": "bilibili",
+    "哔哩哔哩": "bilibili",
+    "douyin": "douyin",
+    "抖音": "douyin",
+    "xiaohongshu": "xiaohongshu",
+    "小红书": "xiaohongshu",
+    "toutiao": "toutiao",
+    "头条": "toutiao",
+    "official": "official",
+    "官网": "official",
+    "news": "news",
+    "新闻": "news",
+}
+PLATFORM_KEYWORDS = {
+    "zhihu": ("知乎", "zhihu.com"),
+    "weibo": ("微博", "weibo.com", "weibo.cn"),
+    "weixin": ("公众号", "微信公众号", "mp.weixin.qq.com"),
+    "bilibili": ("b站", "bilibili", "哔哩哔哩"),
+    "douyin": ("抖音", "douyin.com"),
+    "xiaohongshu": ("小红书", "xiaohongshu.com"),
+}
+PLATFORM_SITE_QUERIES = {
+    "zhihu": ("site:zhihu.com",),
+    "weibo": ("site:weibo.com", "site:weibo.cn"),
+    "weixin": ("site:mp.weixin.qq.com",),
+    "bilibili": ("site:bilibili.com",),
+    "douyin": ("site:douyin.com",),
+    "xiaohongshu": ("site:xiaohongshu.com",),
+}
+PLATFORM_DOMAINS = {
+    "zhihu": ("zhihu.com",),
+    "weibo": ("weibo.com", "weibo.cn"),
+    "weixin": ("mp.weixin.qq.com", "weixin.qq.com"),
+    "bilibili": ("bilibili.com", "b23.tv"),
+    "douyin": ("douyin.com",),
+    "xiaohongshu": ("xiaohongshu.com", "xhslink.com"),
+    "toutiao": ("toutiao.com",),
+}
+NATIVE_PLATFORMS = {"zhihu", "weibo", "weixin", "bilibili"}
+_BVID_RE = re.compile(r"BV[0-9A-Za-z]{10}")
+_MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+        "Mobile/15E148 Safari/604.1"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+    "Referer": "https://m.weibo.cn/",
+}
+
+
+def normalize_platforms(
+    platforms: list[str] | tuple[str, ...] | None,
+    query: str = "",
+) -> list[str]:
+    result: list[str] = []
+    for raw in platforms or []:
+        key = str(raw).strip()
+        mapped = PLATFORM_ALIASES.get(key.lower(), PLATFORM_ALIASES.get(key, key.lower()))
+        if mapped in PLATFORM_DOMAINS and mapped not in result:
+            result.append(mapped)
+    lower_query = (query or "").lower()
+    for platform, words in PLATFORM_KEYWORDS.items():
+        if any(word.lower() in lower_query for word in words) and platform not in result:
+            result.append(platform)
+    return result
+
+
+def _timestamp_date(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if re.fullmatch(r"\d{13}", text):
+        try:
+            return datetime.fromtimestamp(int(text) / 1000).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return ""
+    if re.fullmatch(r"\d{10}", text):
+        return normalize_date(text)
+    return normalize_date(text) or extract_date_from_text(text)
+
+
+def _parse_weibo_date(value: Any) -> str:
+    text = _clean_text(value)
+    if not text:
+        return ""
+    date = normalize_date(text) or extract_date_from_text(text)
+    if date:
+        return date
+    try:
+        return datetime.strptime(text, "%a %b %d %H:%M:%S %z %Y").date().isoformat()
+    except ValueError:
+        return ""
+
+
+def _request_json(
+    client: WebClient,
+    method: str,
+    url: str,
+    *,
+    name: str,
+    **kwargs: Any,
+) -> Any:
+    try:
+        response = client._request(method, url, **kwargs)
+    except requests.RequestException as exc:
+        raise WebError(f"{name}网络错误: {type(exc).__name__}") from exc
+    try:
+        if response.status_code >= 400:
+            body = _clean_text(response.text[:180])
+            raise WebError(f"{name} HTTP {response.status_code}: {body}")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise WebError(f"{name}返回非 JSON") from exc
+    finally:
+        response.close()
+
+
+def _row(
+    title: str,
+    url: str,
+    snippet: str,
+    source: str,
+    published_at: str = "",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    row = {
+        "title": _clean_text(title)[:400],
+        "url": real_url(url),
+        "snippet": _clean_text(snippet)[:700],
+        "source": source,
+    }
+    if published_at:
+        row["published_at"] = published_at
+    if extra:
+        for key, value in extra.items():
+            if value:
+                row[key] = str(value)
+    return row
+
+
+def _numeric_value(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip().replace(",", "")
+        if not text:
+            return None
+        try:
+            number = int(text) if re.fullmatch(r"[-+]?\d+", text) else float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if isinstance(number, float) and not math.isfinite(number):
+        return None
+    return number
+
+
+def _metrics(
+    data: dict[str, Any], fields: tuple[tuple[str, str], ...]
+) -> tuple[dict[str, int | float], dict[str, str]]:
+    metrics: dict[str, int | float] = {}
+    labels: dict[str, str] = {}
+    for key, label in fields:
+        value = _numeric_value(data.get(key))
+        if value is None:
+            continue
+        metrics[key] = value
+        labels[key] = label
+    return metrics, labels
+
+
+def _zhihu_row(kind: str, obj: dict[str, Any], question: dict[str, Any] | None = None) -> dict[str, str]:
+    question = question or {}
+    title = _clean_text(
+        obj.get("title")
+        or question.get("title")
+        or obj.get("name")
+        or ""
+    )
+    excerpt = _clean_text(
+        obj.get("excerpt")
+        or obj.get("content")
+        or obj.get("description")
+        or obj.get("highlight")
+        or ""
+    )
+    url = str(obj.get("url") or question.get("url") or "")
+    question_id = question.get("id") or (
+        obj.get("question_id") if kind == "answer" else None
+    )
+    answer_id = obj.get("id") if kind == "answer" else None
+    if kind == "people":
+        match = re.search(r"/(?:people|members)/([^/?#]+)", url)
+        token = match.group(1) if match else str(
+            obj.get("url_token") or obj.get("id") or ""
+        )
+        url = f"https://www.zhihu.com/people/{token}" if token else ""
+    if urlparse(url).hostname == "api.zhihu.com":
+        if question_id:
+            url = f"https://www.zhihu.com/question/{question_id}"
+            if answer_id:
+                url += f"/answer/{answer_id}"
+        else:
+            match = re.search(r"/(?:questions?|answers?)/(\d+)", url)
+            if match:
+                url = f"https://www.zhihu.com/question/{match.group(1)}"
+    if not url:
+        if kind in {"question", "answer"} and question_id:
+            url = f"https://www.zhihu.com/question/{question_id}"
+            if kind == "answer" and answer_id:
+                url += f"/answer/{answer_id}"
+        elif kind == "article" and obj.get("id"):
+            url = f"https://zhuanlan.zhihu.com/p/{obj['id']}"
+    author = obj.get("author") if isinstance(obj.get("author"), dict) else {}
+    author_name = _clean_text(author.get("name") or "")
+    if author_name:
+        excerpt = f"{excerpt}（作者：{author_name}）" if excerpt else f"作者：{author_name}"
+    published = _timestamp_date(
+        obj.get("created_time")
+        or obj.get("created")
+        or obj.get("updated_time")
+        or question.get("created_time")
+    )
+    if not title:
+        title = excerpt[:120]
+    if not title or not url:
+        return {}
+    return _row(title, url, excerpt, "zhihu-api", published)
+
+
+def parse_zhihu_payload(data: Any) -> list[dict[str, str]]:
+    if not isinstance(data, (dict, list)):
+        return []
+    items: list[Any] = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        body = data.get("data")
+        if isinstance(body, list):
+            items = body
+        elif isinstance(body, dict) and isinstance(body.get("data"), list):
+            items = body["data"]
+        elif isinstance(data.get("items"), list):
+            items = data["items"]
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(row: dict[str, str]) -> None:
+        if row and row.get("url") and row["url"] not in seen:
+            seen.add(row["url"])
+            results.append(row)
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        candidates = [item]
+        obj = item.get("object")
+        if isinstance(obj, dict):
+            candidates.append(obj)
+        for candidate in candidates:
+            kind = str(
+                candidate.get("type") or item.get("type") or ""
+            ).lower()
+            if kind in {"user", "topic"}:
+                continue
+            row = _zhihu_row(
+                kind,
+                candidate,
+                candidate.get("question")
+                if isinstance(candidate.get("question"), dict)
+                else None,
+            )
+            add(row)
+    if not results:
+        stack: list[Any] = [data]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                obj = current.get("object")
+                if isinstance(obj, dict):
+                    add(
+                        _zhihu_row(
+                            str(obj.get("type") or "").lower(),
+                            obj,
+                            obj.get("question")
+                            if isinstance(obj.get("question"), dict)
+                            else None,
+                        )
+                    )
+                stack.extend(current.values())
+            elif isinstance(current, list):
+                stack.extend(current)
+    return results
+
+
+def search_zhihu(
+    client: WebClient, query: str, max_results: int = 10
+) -> list[dict[str, str]]:
+    data = _request_json(
+        client,
+        "GET",
+        client.zhihu_search_url,
+        name="知乎",
+        params={
+            "t": "general",
+            "q": query,
+            "correction": 1,
+            "offset": 0,
+            "limit": max_results,
+            "lc_idx": 0,
+            "show_all_topics": 0,
+        },
+        headers={
+            "Referer": "https://www.zhihu.com/search?type=content",
+            "Accept": "application/json, text/plain, */*",
+        },
+        timeout=client.search_timeout,
+    )
+    rows = parse_zhihu_payload(data)
+    if not rows:
+        raise WebError("知乎 API 无结果或需要登录")
+    return rows[:max_results]
+
+
+def _weibo_mblog_row(mblog: dict[str, Any]) -> dict[str, str]:
+    text = _clean_text(mblog.get("text") or mblog.get("longText") or "")
+    user = mblog.get("user") if isinstance(mblog.get("user"), dict) else {}
+    user_name = _clean_text(user.get("screen_name") or "")
+    ident = str(mblog.get("id") or mblog.get("mid") or mblog.get("idstr") or "")
+    created = _parse_weibo_date(mblog.get("created_at"))
+    if not ident:
+        return {}
+    url = f"https://m.weibo.cn/detail/{ident}"
+    stats = []
+    for key, label in (
+        ("reposts_count", "转发"),
+        ("comments_count", "评论"),
+        ("attitudes_count", "赞"),
+    ):
+        if mblog.get(key) is not None:
+            stats.append(f"{label} {mblog.get(key)}")
+    title = f"{user_name}：{text[:90]}" if user_name else text[:120]
+    snippet = "；".join([item for item in [text, "，".join(stats)] if item])
+    if not title:
+        title = "微博内容"
+    return _row(title, url, snippet, "weibo-api", created)
+
+
+def parse_weibo_payload(data: Any) -> list[dict[str, str]]:
+    if not isinstance(data, dict) or data.get("ok") != 1:
+        return []
+    body = data.get("data")
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    stack: list[Any] = [body]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            mblog = current.get("mblog")
+            if isinstance(mblog, dict):
+                row = _weibo_mblog_row(mblog)
+                if row and row["url"] not in seen:
+                    seen.add(row["url"])
+                    results.append(row)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return results
+
+
+def search_weibo(
+    client: WebClient, query: str, max_results: int = 10
+) -> list[dict[str, str]]:
+    data = _request_json(
+        client,
+        "GET",
+        client.weibo_api_url,
+        name="微博",
+        params={
+            "containerid": f"100103type=1&q={query}",
+            "page_type": "searchall",
+        },
+        headers=_MOBILE_HEADERS,
+        timeout=client.search_timeout,
+    )
+    if isinstance(data, dict) and data.get("ok") != 1:
+        hint = _clean_text(data.get("msg") or data.get("url") or "")
+        raise WebError(f"微博 API 需要登录或被限制: {hint[:120]}")
+    rows = parse_weibo_payload(data)
+    if not rows:
+        raise WebError("微博 API 无结果")
+    return rows[:max_results]
+
+
+def parse_sogou_weixin(html: str, base_url: str = "") -> list[dict[str, str]]:
+    soup = BeautifulSoup(html or "", "lxml")
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in soup.select("ul.news-list li"):
+        link = item.select_one("h3 a")
+        if link is None:
+            continue
+        title = _clean_text(link.get_text(" ", strip=True))
+        url = real_url(link.get("href"), base_url)
+        if not title or not url or url in seen:
+            continue
+        summary = item.select_one(".txt-info") or item.select_one(".txt-box p")
+        snippet = (
+            _clean_text(summary.get_text(" ", strip=True))
+            if summary is not None
+            else ""
+        )
+        date_node = item.select_one("span.s2") or item.select_one(".s2")
+        date = _clean_text(date_node.get_text(" ", strip=True)) if date_node else ""
+        published = extract_date_from_text(date) or extract_date_from_text(snippet)
+        seen.add(url)
+        results.append(
+            _row(title, url, snippet, "weixin-sogou", published)
+        )
+    return results
+
+
+def search_weixin(
+    client: WebClient, query: str, max_results: int = 10
+) -> list[dict[str, str]]:
+    try:
+        response = client._request(
+            "GET",
+            client.weixin_search_url,
+            params={
+                "type": 2,
+                "query": query,
+                "ie": "utf8",
+                "page": 1,
+            },
+            headers={
+                "Referer": "https://weixin.sogou.com/",
+                "Accept": "text/html,application/xhtml+xml,*/*",
+            },
+            timeout=client.search_timeout,
+        )
+    except requests.RequestException as exc:
+        raise WebError(f"搜狗微信网络错误: {type(exc).__name__}") from exc
+    try:
+        if response.status_code >= 400:
+            raise WebError(f"搜狗微信 HTTP {response.status_code}")
+        html = response.text
+    finally:
+        response.close()
+    if not html or len(html) < 500 or "请输入验证码" in html:
+        raise WebError("搜狗微信无结果或触发验证码")
+    rows = parse_sogou_weixin(html, client.weixin_search_url)
+    if not rows:
+        raise WebError("搜狗微信无结果")
+    return rows[:max_results]
+
+
+def parse_bilibili_search(data: Any) -> list[dict[str, str]]:
+    if not isinstance(data, dict) or data.get("code") != 0:
+        return []
+    body = data.get("data")
+    if not isinstance(body, dict) or not isinstance(body.get("result"), list):
+        return []
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in body["result"]:
+        if not isinstance(item, dict):
+            continue
+        title = _clean_text(item.get("title") or "")
+        bvid = str(item.get("bvid") or "")
+        url = real_url(
+            item.get("arcurl")
+            or (f"https://www.bilibili.com/video/{bvid}" if bvid else "")
+        )
+        if not title or not url or url in seen:
+            continue
+        parts: list[str] = []
+        if item.get("author"):
+            parts.append(f"UP主：{_clean_text(item.get('author'))}")
+        if item.get("play") is not None:
+            parts.append(f"播放：{item.get('play')}")
+        if item.get("like") is not None:
+            parts.append(f"点赞：{item.get('like')}")
+        if item.get("duration"):
+            parts.append(f"时长：{_clean_text(item.get('duration'))}")
+        description = _clean_text(item.get("description") or "")
+        if description:
+            parts.append(description)
+        if item.get("tag"):
+            parts.append("标签：" + _clean_text(item.get("tag")))
+        published = _timestamp_date(item.get("pubdate"))
+        seen.add(url)
+        results.append(
+            _row(
+                title,
+                url,
+                "；".join(parts),
+                "bilibili-api",
+                published,
+            )
+        )
+    return results
+
+
+def search_bilibili(
+    client: WebClient, query: str, max_results: int = 10
+) -> list[dict[str, str]]:
+    data = _request_json(
+        client,
+        "GET",
+        client.bilibili_search_url,
+        name="Bilibili",
+        params={
+            "search_type": "video",
+            "keyword": query,
+            "page": 1,
+            "page_size": max_results,
+        },
+        headers={
+            "Referer": "https://search.bilibili.com/",
+            "Accept": "application/json, text/plain, */*",
+        },
+        timeout=client.search_timeout,
+    )
+    if isinstance(data, dict) and data.get("code") not in (0, None):
+        raise WebError(
+            f"Bilibili API 错误: {_clean_text(data.get('message') or '')}"
+        )
+    rows = parse_bilibili_search(data)
+    if not rows:
+        raise WebError("Bilibili API 无结果")
+    return rows[:max_results]
+
+
+def format_bilibili_view(
+    data: Any, url: str = ""
+) -> dict[str, Any]:
+    if not isinstance(data, dict) or data.get("code") != 0:
+        raise WebError("Bilibili 视频详情 API 无结果")
+    body = data.get("data")
+    if not isinstance(body, dict):
+        raise WebError("Bilibili 视频详情 API 无结果")
+    title = _clean_text(body.get("title") or "") or "Bilibili 视频"
+    bvid = str(body.get("bvid") or "")
+    canonical = f"https://www.bilibili.com/video/{bvid}" if bvid else url
+    owner = body.get("owner") if isinstance(body.get("owner"), dict) else {}
+    stat = body.get("stat") if isinstance(body.get("stat"), dict) else {}
+    published = _timestamp_date(body.get("pubdate"))
+    lines = [f"# {title}", f"URL: {canonical}"]
+    if owner.get("name"):
+        lines.append(
+            f"UP主: {_clean_text(owner.get('name'))}（mid: {owner.get('mid', '')}）"
+        )
+    if published:
+        lines.append(f"发布时间: {published}")
+    if body.get("duration") is not None:
+        lines.append(f"时长: {body.get('duration')} 秒")
+    stat_names = (
+        ("view", "播放"),
+        ("danmaku", "弹幕"),
+        ("reply", "评论"),
+        ("favorite", "收藏"),
+        ("coin", "投币"),
+        ("share", "分享"),
+        ("like", "点赞"),
+    )
+    stats = [
+        f"{label}: {stat[key]}"
+        for key, label in stat_names
+        if stat.get(key) is not None
+    ]
+    if stats:
+        lines.append("数据: " + "；".join(stats))
+    if body.get("tname"):
+        lines.append(f"分区: {_clean_text(body.get('tname'))}")
+    if body.get("desc"):
+        lines.append("简介:\n" + _clean_text(body.get("desc")))
+    metrics, metric_labels = _metrics(stat, stat_names)
+    page = {
+        "url": canonical,
+        "status": 200,
+        "title": title,
+        "published_at": published,
+        "content": "\n".join(lines),
+        "content_type": "text/plain",
+        "source": "bilibili-api",
+    }
+    if metrics:
+        page["metrics"] = metrics
+        page["metric_labels"] = metric_labels
+    return page
+
+
+def _fetch_bilibili_view(
+    client: WebClient, bvid: str, url: str
+) -> dict[str, Any]:
+    data = _request_json(
+        client,
+        "GET",
+        client.bilibili_view_url,
+        name="Bilibili",
+        params={"bvid": bvid},
+        headers={
+            "Referer": "https://www.bilibili.com/",
+            "Accept": "application/json, text/plain, */*",
+        },
+        timeout=client.search_timeout,
+    )
+    return format_bilibili_view(data, url)
+
+
+def format_zhihu_entity(
+    data: Any, url: str = ""
+) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise WebError("知乎 API 返回格式异常")
+    title = _clean_text(
+        data.get("title")
+        or (data.get("question") or {}).get("title")
+        or ""
+    )
+    body = _clean_text(data.get("content") or data.get("excerpt") or "")
+    author = data.get("author") if isinstance(data.get("author"), dict) else {}
+    published = _timestamp_date(
+        data.get("created_time") or data.get("created") or data.get("updated_time")
+    )
+    if not title and not body:
+        raise WebError("知乎 API 无正文")
+    lines = []
+    if title:
+        lines.append(f"# {title}")
+    if url:
+        lines.append(f"URL: {url}")
+    if author.get("name"):
+        lines.append(f"作者: {_clean_text(author.get('name'))}")
+    if published:
+        lines.append(f"发布时间: {published}")
+    if body:
+        lines.append("")
+        lines.append(body)
+    return {
+        "url": url,
+        "status": 200,
+        "title": title,
+        "published_at": published,
+        "content": "\n".join(lines),
+        "content_type": "text/plain",
+        "source": "zhihu-api",
+    }
+
+
+def format_zhihu_member(
+    data: Any, url: str = ""
+) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise WebError("知乎成员 API 返回格式异常")
+    body = data.get("data") if isinstance(data.get("data"), dict) else data
+    name = _clean_text(body.get("name") or "")
+    token = str(body.get("url_token") or body.get("id") or "")
+    if not name and not token:
+        raise WebError("知乎成员 API 无资料")
+    canonical = (
+        f"https://www.zhihu.com/people/{token}" if token else url
+    )
+    lines = [f"# 知乎用户：{name or token}", f"URL: {canonical}"]
+    fields: list[tuple[str, str]] = [
+        ("回答数", "answer_count"),
+        ("提问数", "question_count"),
+        ("文章数", "articles_count"),
+        ("关注者数", "follower_count"),
+        ("关注者数", "followers_count"),
+        ("关注数", "following_count"),
+        ("获赞数", "voteup_count"),
+        ("感谢数", "thanks_count"),
+        ("收藏数", "favlists_count"),
+    ]
+    seen_labels: set[str] = set()
+    for label, key in fields:
+        if label in seen_labels or body.get(key) is None:
+            continue
+        seen_labels.add(label)
+        lines.append(f"{label}: {body.get(key)}")
+    headline = _clean_text(body.get("headline") or "")
+    description = _clean_text(body.get("description") or "")
+    if headline:
+        lines.append("简介: " + headline)
+    elif description:
+        lines.append("简介: " + description)
+    metrics, metric_labels = _metrics(
+        body, tuple((key, label) for label, key in fields)
+    )
+    page = {
+        "url": canonical,
+        "status": 200,
+        "title": name or token,
+        "published_at": "",
+        "content": "\n".join(lines),
+        "content_type": "text/plain",
+        "source": "zhihu-api",
+    }
+    if metrics:
+        page["metrics"] = metrics
+        page["metric_labels"] = metric_labels
+    return page
+
+
+def _fetch_zhihu_member(
+    client: WebClient, token: str, url: str
+) -> dict[str, Any]:
+    data = _request_json(
+        client,
+        "GET",
+        f"{client.zhihu_api_base}/members/{token}",
+        name="知乎成员",
+        params={
+            "include": (
+                "answer_count,question_count,articles_count,"
+                "follower_count,following_count,voteup_count,"
+                "thanks_count,favlists_count,headline,description,"
+                "name,url_token"
+            )
+        },
+        headers={
+            "Referer": "https://www.zhihu.com/",
+            "Accept": "application/json, text/plain, */*",
+        },
+        timeout=client.search_timeout,
+    )
+    return format_zhihu_member(data, url)
+
+
+def _fetch_zhihu_entity(
+    client: WebClient, entity: str, ident: str, url: str
+) -> dict[str, Any]:
+    data = _request_json(
+        client,
+        "GET",
+        f"{client.zhihu_api_base}/{entity}/{ident}",
+        name="知乎",
+        params={
+            "include": "content,excerpt,title,created_time,updated_time,author.name"
+        },
+        headers={
+            "Referer": "https://www.zhihu.com/",
+            "Accept": "application/json, text/plain, */*",
+        },
+        timeout=client.search_timeout,
+    )
+    return format_zhihu_entity(data, url)
+
+
+def format_weibo_status(
+    data: Any, url: str = ""
+) -> dict[str, Any]:
+    if not isinstance(data, dict) or data.get("ok") != 1:
+        raise WebError("微博状态 API 无结果或需要登录")
+    body = data.get("data")
+    if not isinstance(body, dict):
+        raise WebError("微博状态 API 无结果")
+    text = _clean_text(body.get("text") or body.get("longText") or "")
+    user = body.get("user") if isinstance(body.get("user"), dict) else {}
+    user_name = _clean_text(user.get("screen_name") or "")
+    published = _parse_weibo_date(body.get("created_at"))
+    ident = str(body.get("id") or body.get("mid") or body.get("idstr") or "")
+    canonical = f"https://m.weibo.cn/detail/{ident}" if ident else url
+    stats = []
+    for key, label in (
+        ("reposts_count", "转发"),
+        ("comments_count", "评论"),
+        ("attitudes_count", "赞"),
+    ):
+        if body.get(key) is not None:
+            stats.append(f"{label}: {body[key]}")
+    lines = [f"# 微博（{user_name or '未知用户'}）", f"URL: {canonical}"]
+    if user_name:
+        lines.append(f"作者: {user_name}")
+    if published:
+        lines.append(f"发布时间: {published}")
+    if stats:
+        lines.append("数据: " + "；".join(stats))
+    if text:
+        lines.append("")
+        lines.append(text)
+    metric_fields = (
+        ("reposts_count", "转发"),
+        ("comments_count", "评论"),
+        ("attitudes_count", "赞"),
+    )
+    metrics, metric_labels = _metrics(body, metric_fields)
+    page = {
+        "url": canonical,
+        "status": 200,
+        "title": f"{user_name}：{text[:80]}" if user_name else text[:120],
+        "published_at": published,
+        "content": "\n".join(lines),
+        "content_type": "text/plain",
+        "source": "weibo-api",
+    }
+    if metrics:
+        page["metrics"] = metrics
+        page["metric_labels"] = metric_labels
+    return page
+
+
+def _fetch_weibo_status(
+    client: WebClient, ident: str, url: str
+) -> dict[str, Any]:
+    data = _request_json(
+        client,
+        "GET",
+        client.weibo_status_url,
+        name="微博",
+        params={"id": ident},
+        headers=_MOBILE_HEADERS,
+        timeout=client.search_timeout,
+    )
+    return format_weibo_status(data, url)
+
+
+def _fetch_weibo_user(
+    client: WebClient, uid: str, url: str
+) -> dict[str, Any]:
+    data = _request_json(
+        client,
+        "GET",
+        client.weibo_api_url,
+        name="微博",
+        params={"type": "uid", "value": uid},
+        headers=_MOBILE_HEADERS,
+        timeout=client.search_timeout,
+    )
+    body = data.get("data") if isinstance(data, dict) else None
+    user = body.get("userInfo") if isinstance(body, dict) else None
+    if not isinstance(user, dict):
+        raise WebError("微博用户 API 无结果")
+    name = _clean_text(user.get("screen_name") or "")
+    description = _clean_text(user.get("description") or "")
+    lines = [f"# 微博用户：{name or uid}", f"URL: {url}"]
+    user_fields = (
+        ("followers_count", "粉丝"),
+        ("follow_count", "关注"),
+        ("statuses_count", "微博数"),
+    )
+    for key, label in user_fields:
+        if user.get(key) is not None:
+            lines.append(f"{label}: {user[key]}")
+    if description:
+        lines.append("简介: " + description)
+    metrics, metric_labels = _metrics(user, user_fields)
+    page = {
+        "url": url,
+        "status": 200,
+        "title": name or uid,
+        "published_at": "",
+        "content": "\n".join(lines),
+        "content_type": "text/plain",
+        "source": "weibo-api",
+    }
+    if metrics:
+        page["metrics"] = metrics
+        page["metric_labels"] = metric_labels
+    return page
+
+
+def search_platform(
+    client: WebClient,
+    platform: str,
+    query: str,
+    max_results: int = 10,
+) -> list[dict[str, str]]:
+    key = PLATFORM_ALIASES.get(platform.lower(), PLATFORM_ALIASES.get(platform, platform))
+    if key == "zhihu":
+        return search_zhihu(client, query, max_results)
+    if key == "weibo":
+        return search_weibo(client, query, max_results)
+    if key == "weixin":
+        return search_weixin(client, query, max_results)
+    if key == "bilibili":
+        return search_bilibili(client, query, max_results)
+    raise WebError(f"平台 {platform} 暂无原生搜索适配器")
+
+
+def fetch_platform_url(
+    client: WebClient, url: str
+) -> dict[str, Any] | None:
+    url = real_url(url)
+    if not url:
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host.endswith("bilibili.com"):
+        match = _BVID_RE.search(url)
+        if not match:
+            return None
+        return _fetch_bilibili_view(client, match.group(0), url)
+    if host.endswith("zhihu.com"):
+        match = re.search(r"/question/(\d+)/answer/(\d+)", path)
+        if match:
+            return _fetch_zhihu_entity(
+                client, "answers", match.group(2), url
+            )
+        match = re.search(r"/question/(\d+)", path)
+        if match:
+            return _fetch_zhihu_entity(
+                client, "questions", match.group(1), url
+            )
+        if host == "zhuanlan.zhihu.com":
+            match = re.search(r"/p/(\d+)", path)
+            if match:
+                return _fetch_zhihu_entity(
+                    client, "articles", match.group(1), url
+                )
+        parts = [part for part in path.split("/") if part]
+        token = ""
+        if (
+            len(parts) >= 4
+            and parts[:2] == ["api", "v4"]
+            and parts[2] in {"members", "people", "org"}
+        ):
+            token = parts[3]
+        elif (
+            len(parts) >= 2
+            and parts[0] in {"people", "org", "members"}
+        ):
+            token = parts[1]
+        if token:
+            return _fetch_zhihu_member(client, token, url)
+        return None
+    if host.endswith("weibo.com") or host.endswith("weibo.cn"):
+        match = re.search(r"/(?:detail|status)/([A-Za-z0-9]+)", path)
+        if not match:
+            match = re.search(r"^/\d+/([A-Za-z0-9]+)", path)
+        if match:
+            return _fetch_weibo_status(client, match.group(1), url)
+        match = re.search(r"/u/(\d+)", path)
+        if match:
+            return _fetch_weibo_user(client, match.group(1), url)
+        return None
+    return None

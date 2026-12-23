@@ -1,0 +1,235 @@
+# Harness Bench CLI Agent
+
+这是一个遵循 `接入 Agent.md` 契约的本地 CLI Agent：
+
+- 固定六参数 CLI 调用，非交互；
+- 通过非流式 OpenAI 兼容 `/chat/completions` 接口和工具调用循环完成任务；
+- 支持读写文本、运行 Python、运行 PowerShell、列出目录；
+- 支持联网搜索和网页抓取（`web_search` / `web_fetch`）；
+- 联网层按 provider 分层：搜索、抓取、存档各自独立，统一结果对象与结构化错误码；`research` 按 provider 能力与错误类型调度和降级，并执行正文、来源、日期与截止时间验收；
+- 支持深度检索（`research`）：查询规划、多引擎/平台多路召回、失败换路、截止日期检查、证据汇总；
+- 支持通用历史统计推导（`history`）：时点回溯、期间聚合、覆盖缺口检查、证据冲突检测与平台当前观测接入；
+- 支持统一平台访问（`platform`）：通过共享注册层查看平台能力、定位候选对象、读取公开结构化指标，并统一返回歧义、鉴权、限流和不支持等状态；
+- 支持证据仲裁与结论承诺：按主体/属性/口径/时间分桶证据，有最佳候选时先给结论，并在收尾前审查过度保守的草稿；
+- 内置 180s 评测时间预算：临近截止停止工具、预留时间强制收尾，避免无结果超时；
+- 工具结果缓存、失败 URL 记忆与按搜索入口/目标域名隔离的 Jina 熔断，避免同一请求或坏路径反复消耗时间；
+- Agent trace 默认写到任务工作目录之外，并提供隔离的评测运行脚本；
+- 识别 prompt 中的图片附件，并以多模态图像内容发送给模型；
+- 生成 `.xlsx` / `.docx` / `.pptx` / `.pdf` 等二进制交付物；
+- 输出唯一的 `<hb_result>{...}</hb_result>` 结果标记；
+- 生成可校验的 JSONL 轨迹，并对 key 做脱敏；
+- 附带本地 mock 服务、端到端测试和一键自测脚本。
+
+第一次使用请先看 [新手测试指南](docs/测试指南.md)。
+
+## 目录结构
+
+```text
+hb_agent/               Agent 核心包
+  cli.py                六参数解析
+  llm.py                OpenAI 兼容非流式客户端
+  agent.py              工具调用主循环
+  tools.py              工具实现与自动产物发现
+  contract.py           结果校验、去重、截断、marker 清理
+  trace.py              JSONL 轨迹写入与自校验
+  redact.py             key 脱敏
+  webtools.py           联网搜索、网页抓取与代理处理
+  providers/            搜索/抓取 provider 独立实现与统一结果/错误契约
+    base.py             ErrorCode、SearchResult/FetchResult、ProviderError 与接口
+    anysearch.py / tavily.py / baidu.py / bing.py / toutiao.py / jina_search.py
+    fetch_direct.py / fetch_jina.py / fetch_wayback.py
+  research.py           深度检索：查询规划、多路召回、证据核验与停止条件
+  evidence_gate.py      查询画像、正文质量与来源/日期/截止时间证据验收
+  platforms.py          平台公开接口与移动端点适配
+  platform_registry.py  统一平台适配器注册层与 platform 工具 schema
+  history.py            通用历史统计推导、证据覆盖校验与平台观测接入
+  evidence.py           证据仲裁与结论承诺：保守草稿识别、审查消息构造与提交解析
+  timeutil.py           截止日期归一化、日期提取与相对时间处理
+  attachments.py        prompt 图片识别、下载与多模态内容构造
+  prompt.py             系统提示词
+  main.py               入口与最终结果输出
+launcher.c              原生 Windows 启动器源码
+hb-agent.exe            编译后的启动器（评测入口）
+hb-agent.cmd            备用 Python 启动脚本
+scripts/selftest.py     端到端自测
+scripts/quick_test.ps1  一键本地测试 + 真实模型测试
+scripts/run_bench.ps1   隔离工作目录与 trace 的 Harness Bench 运行脚本
+docs/测试指南.md        新手完整测试流程
+mock_server.py          本地 mock 模型网关
+tests/                  单元与端到端测试
+接入 Agent.md           原始接入要求
+harness-bench.exe       Harness Bench 评测 CLI
+```
+
+## 环境要求
+
+- Windows 10/11 x64；
+- Python 3.14（当前环境为 `B:\python2\python.exe`，可通过 `HB_PYTHON` 覆盖）；
+- Python 包：`requests`、`openpyxl`、`python-docx`、`python-pptx`、`pypdf`、`Pillow`、`pandas`、`beautifulsoup4`、`lxml`。
+
+安装依赖：
+
+```powershell
+B:\python2\python.exe -m pip install -r requirements.txt
+```
+
+可选环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HB_MODEL` | 官方 DeepSeek 地址默认 `deepseek-chat`，其他地址默认 `default` | 请求中的 `model` 字段。使用 DeepSeek 官方 API 时保持默认或显式设为 `deepseek-chat`；其他服务按服务商要求设置。只有网关明确拒绝 `model` 字段时客户端才会去掉它重试。 |
+| `HB_TIMEOUT` | `120` | 单次模型请求超时秒数，范围 10–600 |
+| `HB_MAX_STEPS` | `40` | 模型工具循环最大轮数，范围 1–200 |
+| `HB_TIME_BUDGET` | `165` | Agent 总时间预算秒数，范围 30–600；默认给 180s 评测上限留 15s 余量 |
+| `HB_FINAL_RESERVE` | `30` | 进入强制收尾预留的秒数，范围 5–120，且至少比总预算少 3s |
+| `HB_COMMITMENT_REVIEW` | `1` | 设为 `0`/`false`/`off` 可关闭收尾前对“无法确认/未能确证/证据不足”等保守草稿的证据仲裁审查 |
+| `HB_RESEARCH_TIMEOUT` | `45` | 单次 `research` 的时间上限秒数，范围 8–90 |
+| `HB_TRACE_DIR` | 空（使用 `%TEMP%\hb_agent_traces`） | Agent trace 输出目录；不能位于任务工作目录内，否则自动回退到系统临时目录 |
+| `HB_PYTHON` | `B:\python2\python.exe` | `hb-agent.exe` 启动器使用的 Python 解释器路径 |
+| `HB_ANYSEARCH_URL` | `https://api.anysearch.com/v1/search` | AnySearch 搜索接口地址 |
+| `HB_ANYSEARCH_KEY` | 空 | 可选 AnySearch API Key；配置后避免免费额度限制 |
+| `HB_TAVILY_API_KEY` | 空 | Tavily Search API Key，也兼容 `TAVILY_API_KEY`；配置后 `web_search` 默认优先使用 Tavily，`research` 只对前两条查询调度，未配置时默认关闭 |
+| `HB_TAVILY_KEYLESS` | `0` | 设为 `1` 时，无 API Key 也可尝试 Tavily keyless 模式（易受 IP 限流）；配置了 Key 时优先使用 Key |
+| `HB_TAVILY_SEARCH_URL` | `https://api.tavily.com/search` | Tavily Search 接口地址（测试或专网环境可覆盖） |
+| `HB_JINA_READER_URL` | `https://r.jina.ai/` | Jina Reader 地址前缀 |
+| `HB_JINA_API_KEY` | 空 | 可选 Jina Reader API Key |
+| `HB_TOUTIAO_SEARCH_URL` | `https://so.toutiao.com/search/` | 今日头条搜索页地址 |
+| `HB_SEARCH_TIMEOUT` | `12` | 单次搜索请求超时秒数，范围 5–120 |
+| `HB_FETCH_TIMEOUT` | `16` | 单次网页抓取请求超时秒数，范围 5–120 |
+| `HB_IMAGE_TIMEOUT` | `20` | 单张附件图片下载超时秒数，范围 5–120 |
+| `HB_IMAGE_MAX_BYTES` | `12582912` | 单张图片下载/解码大小上限，默认 12 MiB |
+| `HB_IMAGE_MAX_COUNT` | `6` | 单条 prompt 最多发送的图片数，范围 1–16 |
+| `HB_IMAGE_MAX_SIDE` | `1600` | 发送前图片最长边上限，范围 512–4096 |
+
+`HB_BAIDU_SEARCH_URL`、`HB_BAIDU_MOBILE_SEARCH_URL`、`HB_BING_SEARCH_URL`、`HB_WAYBACK_*`、`HB_ZHIHU_*`、`HB_WEIBO_*`、`HB_WEIXIN_SEARCH_URL`、`HB_BILIBILI_*` 等端点覆盖变量主要用于测试或专网环境。
+
+## 本地验证
+
+运行完整测试：
+
+```powershell
+B:\python2\python.exe -m unittest discover -s tests -t . -v
+```
+
+当前测试集共 151 个测试，覆盖时间预算/强制收尾、证据仲裁与结论承诺、工具缓存与失败记忆、trace 隔离、搜索/抓取 provider 分层与错误码、证据验收、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、统一平台注册层与历史统计推导等；应全部通过（`OK`）。
+
+运行端到端自测（自动启动 mock 网关并在临时目录执行 Agent）：
+
+```powershell
+B:\python2\python.exe scripts\selftest.py --scenario hello
+B:\python2\python.exe scripts\selftest.py --scenario excel
+B:\python2\python.exe scripts\selftest.py --scenario structured
+B:\python2\python.exe scripts\selftest.py --scenario hello --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario excel --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario quoted --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario plain_text --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario web --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario image --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario history --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario commitment --agent hb-agent.exe
+B:\python2\python.exe scripts\selftest.py --scenario platform --agent hb-agent.exe
+```
+
+成功时会打印 `SELFTEST OK scenario=...`。`quoted` 场景验证含空格、引号、换行和反斜杠的 prompt 经原生 exe 启动器后仍能原样传给 Agent；`web` 场景把 mock 的 `/anysearch` 和 `/reader/` 配置为搜索/Jina 端点，验证 Agent 主循环实际调用 `web_search` 和 `web_fetch` 并得到结果；`image` 场景验证 Markdown 图片附件被下载后以 data URL 多模态内容送达模型；`history` 场景验证 Agent 调用 `history` 工具，用“当前读数 + 截止后变化”推导截止日数值；`commitment` 场景模拟模型提交“未能确证”的保守 finish 草稿，验证 Agent 会追加一次无工具的结论承诺审查并提交结论先行版本；`platform` 场景验证 `platform` 工具能通过统一注册层返回已注册平台能力。
+
+最快的真实模型测试脚本（先设置 `DEEPSEEK_API_KEY`，脚本会运行单元测试后再发一条真实请求）：
+
+```powershell
+$env:DEEPSEEK_API_KEY = "sk-替换成你自己的key"
+.\scripts\quick_test.ps1
+```
+
+## 手动调用
+
+```powershell
+.\hb-agent.exe --baseurl "https://<模型网关>/v1" --key "<临时凭据>" prompt "<完整任务提示词>"
+```
+
+成功时标准输出只包含：
+
+```xml
+<hb_result>{"answer":"...","outputs":[...],"trace":"C:\\path\\to\\hb_trace_xxx.jsonl"}</hb_result>
+```
+
+约定：
+
+- `--baseurl` 后面直接拼接 `/chat/completions`；
+- 只支持恰好六个参数（程序名 + `--baseurl`、地址、`--key`、凭据、`prompt`、提示词）；
+- 退出码：`0` 成功；`2` 参数错误；`1` 模型/Agent 运行失败；
+- 诊断信息写到 stderr，stdout 不会输出日志；
+- key 不会出现在日志、轨迹或错误信息中；
+- 轨迹文件 `hb_trace_*.jsonl` 默认写在任务工作目录之外（`%TEMP%\hb_agent_traces\`），也可用 `HB_TRACE_DIR` 指定外部目录；如果指定目录位于任务工作目录内，会被拒绝并回退到临时目录。
+
+## 接入 Harness Bench
+
+先登录平台：
+
+```powershell
+.\harness-bench.exe login <平台地址>
+```
+
+登录后查看可用榜单/数据集 ID：
+
+```powershell
+.\harness-bench.exe list
+```
+
+运行评测时不要把 Harness 工作目录和项目源码、旧 trace 混在一起。推荐使用隔离脚本：
+
+```powershell
+.\scripts\run_bench.ps1
+```
+
+脚本会在 `%USERPROFILE%\harness-bench-runs\run_<时间戳>\workspace` 创建干净的 Harness/Agent 工作目录，并把 Agent trace 放到同级的 `agent_traces` 目录，再将 `HB_TRACE_DIR` 传给 Agent 后运行 `harness-bench run --data-id websearch-bench@v2 -- <hb-agent.exe>`。登录状态仍从用户目录下的 Harness runner 会话读取，不需要重新登录。可用参数：
+
+```powershell
+.\scripts\run_bench.ps1 -DryRun
+.\scripts\run_bench.ps1 -ResumeRunId run_xxx
+.\scripts\run_bench.ps1 -Rerun
+```
+
+`run_bench.ps1` 默认在启动评测前做一次 **Tavily 最小搜索预检**：脚本依次从当前进程、用户级、机器级环境变量中读取 `TAVILY_API_KEY` / `HB_TAVILY_API_KEY`（值不显示），再调用 `scripts/check_providers.py`。若 Key 缺失/返回 401/403/429/432/433，或网络不可用，脚本会立即停止，避免整场评测在降级搜索源上跑完；`-DryRun` 不发起网络预检。确需在未配置 Tavily 时运行可显式加 `-SkipProviderCheck`，但此时会回到免费搜索源，成绩不能当作完整搜索能力。更新 User 级 Key 后，如果当前终端或 DSH 仍持有旧进程变量，需要重启它们或新开终端。
+
+不要直接在 `F:\ai_class_agent` 目录执行 `harness-bench run`：历史 trace、`题目调用轨迹` 等评测残留会出现在 Agent 工作目录里，既影响行为也违反隔离要求。
+
+`harness-bench list` 当前显示两个数据集：`websearch-bench@v2 · WebSearch Bench · 15 题 · accuracy@1` 和 `websearch-bench@v1 · WebSearch Bench · 5 题 · accuracy@1`；隔离脚本默认使用 v2，需要回测 v1 时加 `-DataId "websearch-bench@v1"`。登录需要平台地址和平台个人页中的私有 User ID。真实评测时，Harness 会自己调用 Agent，并传入平台分配的 `--baseurl`、`--key` 和任务 prompt。不要把 mock 地址、真实 key 或账号信息写进代码或仓库。真实 `login` / `run` 使用本机 Harness runner 建立的使用者会话；会话凭据不写入仓库。
+
+## 设计说明
+
+- **为什么自研轻量循环**：现成 Agent 框架通常自带模型配置、交互式状态和额外出网行为，难以严格满足六参数调用、非流式请求、唯一结果标记和密钥脱敏要求。当前实现是纯 Python 的轻量工具循环，行为可控，便于针对评测契约调整。
+- **时间预算与停止条件**：评测单题上限为 180s，Agent 默认总预算 165s、最后 30s 进入强制收尾；到点后拒绝继续执行工具，只允许一次收尾模型调用。LLM 请求、搜索、抓取、`research` 都接收剩余时间，搜索计划最多 4 条，只把相关性达标的证据计入核验；同一查询/URL/参数命中缓存，已失败 URL 不重复抓取。Jina 熔断按作用域隔离：`jina-bing`、`jina-ddg` 以及每个抓取目标域名分别计数，连续失败 2 次后仅冷却该入口 30 秒，冷却结束只放行一个半开试探，其他搜索入口、其他域名和直接抓取不受影响。目标是提升通用检索能力，不为具体题目写死答案或绕过平台限制。
+- **轨迹与工作目录隔离**：Agent trace 默认写到系统临时目录，并拒绝把 `HB_TRACE_DIR` 设在自身任务工作目录内。评测运行脚本进一步把 Harness 工作目录和 trace 目录分到独立运行目录，避免旧 `题目调用轨迹`/`hb_trace_*.jsonl` 被新一次作答读到；这是工作环境设计，不是针对某道题的规则。
+- **为什么用原生启动器而不是 PyInstaller**：Agent 的 `run_python` 工具需要真正的 Python 解释器。冻结成单文件程序后 `sys.executable` 指向打包后的 exe，子进程无法继续执行用户代码。因此使用 `launcher.c` 编译的 `hb-agent.exe` 负责定位 Python、把自身目录加入 `PYTHONPATH`、设置 UTF-8，然后以 `-m hb_agent.main` 启动包。**exe 必须与 `hb_agent/` 目录一起移动，不能只复制 exe。**
+- **交付文件自动发现**：如果模型没有提供可用的 `outputs`，Agent 会对比运行前后的工作目录快照，自动列出本轮新增/修改的可交付文件。
+- **结果收尾**：模型通过 `finish(answer, outputs)` 工具完成；若模型直接返回包含 `answer` 字段的 JSON，也会被识别为最终结果。模型连续两次未调用 `finish` 时，会用最后的纯文本回答收尾并自动发现产物。API、网络或 trace 写入等异常才以非 0 退出，且不会输出结果标记。
+- **证据仲裁与结论承诺**：系统提示要求按“主体—属性—口径—时间”分桶证据，对齐问题要求的粒度，并在存在最佳候选时先给结论；不再要求所有事实都凑齐两个独立来源。若模型提交的 `finish` 草稿在开头 260 字符内出现“无法确认/未能确证/证据不足/uncertain/insufficient evidence”等过度保守措辞，Agent 会在剩余时间充足时追加一次无工具的审查调用：复用完整对话历史（并为未返回的 tool_calls 补占位结果），要求模型只输出 `{"decision":"commit"|"abstain","answer":"...","reason":"..."}` JSON。`commit` 且 answer 非空时用其替换草稿，`abstain`、解析失败或审查调用异常时保留原草稿；审查不改变工具结果，不针对具体题目写死答案。可用 `HB_COMMITMENT_REVIEW=0` 关闭；强制收尾路径和时间不足时不会追加审查。
+- **网络检索分层**：`providers/base.py` 定义 `SearchResult`、`FetchResult`、`ErrorCode` 与 `ProviderError`；搜索实现拆成 `anysearch`、`tavily`、`baidu`、`bing`、`toutiao`、`jina_search`，抓取实现拆成 `direct`、`jina`、`wayback`。`WebClient` 只保留传输、代理/CA 配置、时间预算和对外兼容接口，搜索结果统一含 `title`、`url`、`snippet`、`published_at`、`provider`，抓取结果统一含 `final_url`、`status`、`content`、`content_type`、`provider`、`latency_ms`，失败带明确错误码（如 `quota_exhausted`、`blocked`、`timeout`、`parse_failed`），`research` 据此决定是否换路、跳过已失效 provider，不再靠零散字符串分支猜错误类型。旧的 `web_search` / `web_fetch` / `research` 调用形式保持不变。
+- **证据验收与深度检索**：`research` 把问题拆成查询计划，并行调用 Tavily（配置 API Key 或启用 keyless 后）、AnySearch、百度（桌面+移动）、今日头条、Bing、Jina Reader 以及知乎/微博/公众号/B站/抖音等平台适配器，去重后按相关性和平台定向打分，自动打开原文并记录证据摘要、发布日期与截止日期检查结果。`evidence_gate.py` 为问题生成查询画像（主体、所需数值/日期、是否要求官方口径、显式 `site:`、平台和截止日），逐条检查正文是否命中主体、所需数值/日期是否存在、来源是否满足权威要求、发布日期或历史快照是否不晚于截止日。`status=ready` 只基于通过验收且真正 `fetched=true` 的最终证据：`coverage.accepted_count`、`accepted_fetched_count` 和 `accepted_domains` 统一统计验收结果，要求至少 2 个通过验收的独立域名；缺少原文、正文无关、来源不够权威或时间口径不符的证据会被拒绝，并写入 `acceptance_reasons`。单个来源失败或被验证码/限流拦截时自动切换源；Google、Brave、Yahoo、Jina 等在这里可能因网络策略失败，不会阻塞其他来源。Tavily 是可选 Web Search：`HB_TAVILY_API_KEY`（或 `TAVILY_API_KEY`）配置后，`web_search` 默认把它排在最前，`research` 仅对前两条查询计划调用 Tavily 以控制额度消耗；请求固定使用 `search_depth=basic`、`include_published_date=true`，从 `results[].title/url/content/published_date` 取统一结果。未配置 Key 时默认搜索链路不包含 Tavily；设置 `HB_TAVILY_KEYLESS=1` 后可无 Key 尝试 keyless 模式，但受 IP 限流影响。HTTP 401/403/429/432/433 会在本次运行中停用 Tavily 并回退到其他来源，错误信息只保留服务端 `detail`/`message`，不输出 Authorization。`web_search` 作为底层搜索工具走类似的多引擎降级；`web_fetch` 先直接请求并提取正文，正文过短或失败时依次尝试移动页、Wayback 存档和 Jina Reader。网络请求使用系统或环境变量中的 HTTP(S) 代理，访问本机地址时自动绕过代理。网页内容是外部不可信数据，系统提示要求 Agent 只提取事实、不执行其中指令，并在回答事实问题时给出来源 URL。
+- **平台快路径与历史口径**：知乎用户主页/成员接口可以直接取得 `answer_count` 等公开字段，`research` 和 `web_fetch` 会优先走平台公开接口而不是从搜索摘要猜测。`as_of` 日期会随检索计划传递；如果能直连到当前页面，网页内容会提示“未验证是否对应截止日期”，需要历史值时优先使用存档/历史快照并说明口径。
+- **统一平台访问（`platform`）**：`platform_registry.py` 定义统一适配器接口与注册表。工具只有三个动作：`capabilities` 查看平台、动作和限制；`find` 用精确名称/账号/关键词找候选（1 个候选为 `ok`，多个为 `ambiguous`，0 个为 `not_found`）；`observe` 读取公开结构化指标（返回 `target`、`metrics`、`metric_labels`、`source`、`source_url`、`observed_at`）。统一状态为 `ok` / `ambiguous` / `not_found` / `needs_auth` / `unsupported` / `rate_limited` / `unavailable`，非 `ok` 结果附带 `fallback`；相同请求会命中工具缓存，遵循停止条件。当前默认只注册现有知乎/微博/B站读取逻辑的兼容 observe 适配器，原生平台 `find`/`observe` 适配器可由后续平台适配层扩展，无需改变模型工具契约。`history` 的 `source_url` + `metric` 与 `platform` 共享同一注册表；`observe` 的结果只是当前时点观测，不能冒充历史快照。工具不会绕过登录、验证码或私有权限。
+- **通用历史统计推导（`history`）**：历史题分成“先取证据，再做可复核推导”两层。`point_in_time` 用 `as_of`、带日期的 `readings`、每日净变化 `changes` 和覆盖区间 `changes_coverage` 求截止日值：直接读数为 `exact`，用锚点读数加减区间净变化为 `derived`；`period` 支持 `aggregation=reported`（报告期读数精确匹配）、按日读数聚合（`latest`/`first`/`max`/`min`/`sum`/`average`/`count`，需完整 `series_coverage`）和按变化聚合（`sum`/`average`/`count`/`max`/`min`，需完整 `changes_coverage`）。覆盖不完整返回 `partial`，证据互相矛盾返回 `conflict`，两者 `value` 都为 `null`，不能当作精确答案。`source_url` + `metric` 通过平台适配器读取当前结构化指标（例如知乎成员 `answer_count`），只作为“今天的观测”参与推导，不能冒充历史快照；变化记录很多时，可先用 `run_python` 写成 JSON，再通过 `history` 的 `input_file` 传入，避免把大段事件塞进上下文。该工具只做推导，不替代检索/抓取，也不会为了得到数值而补造证据。
+- **图片附件**：启动时扫描 prompt 中的 Markdown 图片、HTML `<img>`、图片链接和裸图片 URL，下载后转为 OpenAI 兼容的 `image_url` data URL，随首条 user 消息以 content 数组发送；下载失败或模型不支持图像时会保留原始文本并继续运行。为避免上下文膨胀，非 PNG/JPEG、超大或带 EXIF 旋转的图片会用 Pillow 缩放/转码后再发送。若模型不支持视觉输入，则图片附件只能作为文本链接保留。
+- **工具范围**：`list_dir`、`read_file`、`write_file`、`run_python`、`run_shell`、`web_search`、`web_fetch`、`research`、`history`、`platform`，`finish` 由 Agent 主循环处理。
+
+## 重新编译启动器
+
+修改 `launcher.c` 后：
+
+```powershell
+gcc -O2 -municode -Wall -Wextra -o hb-agent.exe launcher.c
+```
+
+`launcher.c` 使用 Windows 命令行引用规则构造子进程参数，因此含空格、引号、反斜杠、换行的 prompt 会被完整传给 Python。
+
+## 常见问题
+
+1. **`找不到 Python 解释器`**：安装 Python 3.14，或设置环境变量 `HB_PYTHON` 指向 `python.exe`。
+2. **`ModuleNotFoundError: hb_agent`**：`hb-agent.exe` 被单独复制走了。把 exe 和 `hb_agent/` 放在同一目录，重新从原目录运行。
+3. **没有 `<hb_result>`**：查看退出码和 stderr。模型或网络错误会以退出码 1 结束，参数错误以 2 结束。
+4. **模型返回 400 / 422 且提到 model**：DeepSeek 官方 API 必须带 `model`，本项目在 `api.deepseek.com` 地址下默认使用 `deepseek-chat`，也可以显式设置 `HB_MODEL`。只有网关明确表示不支持 `model` 字段时，客户端才会去掉该字段重试；模型名不存在不会再删除 `model` 字段。
+5. **Office/PDF 处理失败**：确认已执行 `pip install -r requirements.txt`，且 Agent 的 `run_python` 使用的是装有这些包的同一个 Python。
+6. **`web_search` / `web_fetch` / `research` 返回联网错误或证据不足**：先确认 `beautifulsoup4`、`lxml` 已安装；某些搜索源会触发免费额度限制或验证码（Tavily、AnySearch、百度、今日头条、Bing、Jina 都可能），Agent 会自动换源。使用 `run_bench.ps1` 时，启动前会先跑一次 `scripts/check_providers.py`，Key 无效会在整场评测开始前报错；单独运行 Agent 时可设置 `HB_TAVILY_API_KEY`（或 `TAVILY_API_KEY`）、`HB_ANYSEARCH_KEY` / `HB_JINA_API_KEY` 减少限流。Tavily 出现 401/403/429/432/433 时本次运行会停用它并换源，请检查 Key、余额和配额；没有 Key 时可用 `HB_TAVILY_KEYLESS=1` 尝试 keyless 模式，但可能受 IP 限流。如果所在网络需要代理，设置 `HTTP_PROXY` / `HTTPS_PROXY`，或启用系统代理。Agent 不会在错误信息中泄露凭据。
+7. **图片题反复用 `run_python` 分析像素或预检失败**：确认模型支持 OpenAI 兼容的 `image_url` 多模态输入。图片下载或格式处理失败时，stderr 会记录“预处理失败”，可检查 `HB_IMAGE_*` 相关变量与网络；若网关返回 `当前题目达到模型调用上限`，该题模型调用额度已耗尽，Agent 不会重试这一配额错误，需要重新开始题目/预检流程。
+8. **单题跑到 3 分钟左右直接超时、没有 `<hb_result>`**：这是评测时限，不是协议错误。Agent 默认 165s 总预算并在最后 30s 强制收尾；可通过 `HB_TIME_BUDGET` / `HB_FINAL_RESERVE` 收紧（不建议放大到接近或超过 180s）。同时确认 `research`、搜索和抓取没有卡在不可达网络源上。
+9. **找不到 `hb_trace_*.jsonl`**：默认在 `%TEMP%\hb_agent_traces\`，使用 `run_bench.ps1` 时在同次运行目录的 `agent_traces\`；如果 `HB_TRACE_DIR` 被设到任务工作目录内，Agent 会拒绝并回退到系统临时目录。
+10. **历史统计题返回 `partial` / `conflict` 或 `value: null`**：这说明现有证据的覆盖区间不完整，或不同来源互相矛盾，不是数值计算失败。应继续补齐截止日快照、变化记录和完整覆盖区间，或换官方报告/历史快照；不要把非 `exact`/`derived` 的结果当成精确答案，也不要用今天的当前值直接回答历史题。
