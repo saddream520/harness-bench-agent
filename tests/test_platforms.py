@@ -6,12 +6,14 @@ from unittest.mock import patch
 from hb_agent.platforms import (
     _fetch_zhihu_member,
     fetch_platform_url,
+    find_zhihu_candidates,
     format_bilibili_view,
     format_weibo_status,
     format_zhihu_member,
+    parse_zhihu_people_payload,
     parse_zhihu_payload,
 )
-from hb_agent.webtools import WebClient
+from hb_agent.webtools import WebClient, WebError
 
 
 class ZhihuMemberTests(unittest.TestCase):
@@ -55,6 +57,9 @@ class ZhihuMemberTests(unittest.TestCase):
         self.assertEqual(page["metrics"]["answer_count"], 21588)
         self.assertEqual(page["metric_labels"]["answer_count"], "回答数")
         self.assertEqual(page["metrics"]["follower_count"], 1000)
+        self.assertEqual(page["metric_units"]["answer_count"], "个")
+        self.assertTrue(page["observed_at"])
+        self.assertIn("21588 个", text)
 
     def test_bilibili_formatter_exposes_metrics(self) -> None:
         page = format_bilibili_view(
@@ -71,6 +76,7 @@ class ZhihuMemberTests(unittest.TestCase):
         self.assertEqual(page["metrics"]["view"], 5)
         self.assertEqual(page["metrics"]["like"], 2)
         self.assertEqual(page["metric_labels"]["view"], "播放")
+        self.assertTrue(page["observed_at"])
 
     def test_weibo_formatter_exposes_metrics(self) -> None:
         page = format_weibo_status(
@@ -88,6 +94,8 @@ class ZhihuMemberTests(unittest.TestCase):
         self.assertEqual(page["metrics"]["reposts_count"], 3)
         self.assertEqual(page["metrics"]["comments_count"], 4)
         self.assertEqual(page["metrics"]["attitudes_count"], 5)
+        self.assertTrue(page["observed_at"])
+        self.assertIn("转发: 3 次", page["content"])
 
     def test_member_fetch_uses_api(self) -> None:
         client = WebClient()
@@ -119,6 +127,96 @@ class ZhihuMemberTests(unittest.TestCase):
             )
         self.assertEqual(page, "member page")
         fetch_member.assert_called_once()
+
+    def test_people_payload_builds_public_candidates(self) -> None:
+        rows = parse_zhihu_people_payload(
+            {
+                "data": [
+                    {
+                        "type": "search_result",
+                        "object": {
+                            "type": "people",
+                            "name": "赵泠",
+                            "url_token": "zhao-ling",
+                            "url": "https://api.zhihu.com/people/zhao-ling",
+                            "headline": "科普答主",
+                            "is_verified": True,
+                        },
+                    }
+                ]
+            }
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "zhao-ling")
+        self.assertEqual(rows[0]["name"], "赵泠")
+        self.assertEqual(rows[0]["url"], "https://www.zhihu.com/people/zhao-ling")
+        self.assertEqual(rows[0]["description"], "科普答主")
+        self.assertTrue(rows[0]["verified"])
+
+    def test_zhihu_find_falls_back_to_public_search(self) -> None:
+        client = WebClient()
+        with (
+            patch(
+                "hb_agent.platforms._request_json",
+                side_effect=WebError("知乎搜索返回 400"),
+            ),
+            patch.object(
+                client,
+                "search_detailed",
+                return_value={
+                    "results": [
+                        {
+                            "url": "https://www.zhihu.com/people/zhao-ling?from=search",
+                            "title": "赵泠 - 知乎",
+                            "snippet": "简介",
+                        },
+                        {
+                            "url": "https://www.zhihu.com/question/123",
+                            "title": "问答",
+                        },
+                    ]
+                },
+            ) as search,
+        ):
+            rows = find_zhihu_candidates(client, "赵泠")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "zhao-ling")
+        self.assertEqual(rows[0]["name"], "赵泠")
+        self.assertEqual(rows[0]["url"], "https://www.zhihu.com/people/zhao-ling")
+        search.assert_called_once_with("site:zhihu.com/people 赵泠", max_results=10)
+
+    def test_zhihu_find_prefers_native_people_search(self) -> None:
+        client = WebClient()
+        payload = {
+            "data": [
+                {
+                    "type": "people",
+                    "name": "赵泠",
+                    "url_token": "zhao-ling",
+                }
+            ]
+        }
+        with (
+            patch("hb_agent.platforms._request_json", return_value=payload),
+            patch.object(client, "search_detailed") as search,
+        ):
+            rows = find_zhihu_candidates(client, "赵泠", limit=3)
+        self.assertEqual(rows[0]["url"], "https://www.zhihu.com/people/zhao-ling")
+        search.assert_not_called()
+
+    def test_zhihu_find_reports_not_found_when_fallback_succeeds_empty(self) -> None:
+        client = WebClient()
+        with (
+            patch(
+                "hb_agent.platforms._request_json",
+                side_effect=WebError("知乎搜索返回 400"),
+            ),
+            patch.object(
+                client, "search_detailed", return_value={"results": []}
+            ),
+        ):
+            rows = find_zhihu_candidates(client, "不存在的账号")
+        self.assertEqual(rows, [])
 
 
 if __name__ == "__main__":

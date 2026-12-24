@@ -96,7 +96,8 @@ class EvidenceGateTests(unittest.TestCase):
             "trust": "primary-api",
             "platform": "bilibili",
             "fetched": True,
-            "excerpt": "粉丝数 4084998",
+            "observed_at": "2026-12-20",
+            "excerpt": "粉丝数 4084998 个",
         }
         verdict = assess_item(platform_profile, platform_item)
         self.assertTrue(verdict["accepted"], verdict)
@@ -120,7 +121,7 @@ class EvidenceGateTests(unittest.TestCase):
                 "has_number": True,
                 "has_date": True,
             },
-            "excerpt": "A 的累计值为 100。",
+            "excerpt": "A 的累计值为 100 个。",
         }
         late = {**base, "published_at": "2026-12-15"}
         verdict = assess_item(profile, late)
@@ -188,6 +189,7 @@ class EvidenceGateTests(unittest.TestCase):
                 "trust": "news",
                 "platform": "",
                 "fetched": True,
+                "observed_at": "2024-02-18",
                 "content_checks": checks,
                 "excerpt": "2024年春节档总票房80.16亿元，观影人次1.63亿。",
             },
@@ -216,6 +218,137 @@ class EvidenceGateTests(unittest.TestCase):
         self.assertTrue(is_official_host("www.moe.gov.cn"))
         self.assertFalse(is_official_host("news.example.com"))
         self.assertFalse(is_official_host("notgov.example.com"))
+
+    def test_numeric_claim_requires_subject_metric_unit_and_observed_date(self) -> None:
+        profile = build_profile(
+            "2024年春节档票房是多少",
+            "2024年春节档票房",
+        )
+        base = {
+            "id": "E1",
+            "title": "2024年春节档总票房",
+            "url": "https://news.example.com/a",
+            "domain": "news.example.com",
+            "trust": "news",
+            "platform": "",
+            "fetched": True,
+            "observed_at": "2024-02-18",
+        }
+        no_unit = {**base, "excerpt": "2024年春节档票房80.16"}
+        verdict = assess_item(profile, no_unit)
+        self.assertFalse(verdict["accepted"])
+        self.assertEqual(verdict["numeric_claims"], [])
+        self.assertIn("正文未包含所求数值", verdict["reasons"])
+
+        unrelated_subject = {
+            **base,
+            "title": "其他影片产量",
+            "excerpt": "其他影片产量80.16亿吨。",
+        }
+        verdict = assess_item(profile, unrelated_subject)
+        self.assertFalse(verdict["accepted"])
+        self.assertEqual(verdict["numeric_claims"], [])
+
+        no_date = {
+            **base,
+            "observed_at": "",
+            "published_at": "",
+            "excerpt": "2024年春节档总票房80.16亿元。",
+        }
+        verdict = assess_item(profile, no_date)
+        self.assertFalse(verdict["accepted"])
+        self.assertIn("缺少可核验的观测日期", verdict["reasons"])
+
+        valid = {**base, "excerpt": "2024年春节档总票房80.16亿元。"}
+        verdict = assess_item(profile, valid)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["numeric_claims"][0]["value"], 80.16)
+        self.assertEqual(verdict["numeric_claims"][0]["unit"], "亿元")
+        self.assertEqual(verdict["numeric_claims"][0]["unit_canonical"], "CNY")
+
+    def test_numeric_question_enforces_requested_unit(self) -> None:
+        profile = build_profile(
+            "某公司2026年中期业绩上市开支是多少美元",
+            "某公司2026年中期业绩上市开支",
+            "2026-12-20",
+        )
+        item = {
+            "id": "E1",
+            "title": "某公司2026年中期业绩",
+            "url": "https://www1.hkexnews.hk/example.pdf",
+            "domain": "www1.hkexnews.hk",
+            "trust": "primary",
+            "platform": "",
+            "fetched": True,
+            "observed_at": "2026-12-20",
+            "published_at": "2026-08-31",
+            "excerpt": "上市开支为5,733千美元。",
+        }
+        verdict = assess_item(profile, item)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["numeric_claims"][0]["value"], 5733.0)
+        self.assertEqual(verdict["numeric_claims"][0]["unit_canonical"], "USD")
+
+        wrong_unit = {
+            **item,
+            "excerpt": "上市开支为5,733千元。",
+        }
+        verdict = assess_item(profile, wrong_unit)
+        self.assertFalse(verdict["accepted"])
+        self.assertIn("正文数字与题目所问单位不一致", verdict["reasons"])
+
+    def test_conflicting_numeric_sources_are_flagged(self) -> None:
+        profile = build_profile(
+            "2024年春节档票房是多少",
+            "2024年春节档票房",
+        )
+        evidence = [
+            {
+                "id": "E1",
+                "title": "2024年春节档总票房",
+                "url": "https://news.example.com/a",
+                "domain": "news.example.com",
+                "trust": "news",
+                "platform": "",
+                "fetched": True,
+                "observed_at": "2024-02-18",
+                "excerpt": "2024年春节档总票房80.16亿元。",
+            },
+            {
+                "id": "E2",
+                "title": "2024年春节档票房收官",
+                "url": "https://www.163.com/b",
+                "domain": "163.com",
+                "trust": "news",
+                "platform": "",
+                "fetched": True,
+                "observed_at": "2024-02-18",
+                "excerpt": "2024年春节档总票房80.51亿元。",
+            },
+        ]
+        result = assess_evidence(profile, evidence)
+        self.assertTrue(result["conflict"])
+        self.assertEqual(result["accepted_ids"], [])
+        self.assertEqual(len(result["conflicts"]), 1)
+        self.assertEqual(result["conflicts"][0]["unit"], "亿元")
+        self.assertEqual(
+            {item["id"] for item in result["conflicts"][0]["sources"]},
+            {"E1", "E2"},
+        )
+        for item_id in ("E1", "E2"):
+            self.assertFalse(result["items"][item_id]["accepted"])
+            self.assertIn(
+                "不同来源的同一指标数值冲突",
+                result["items"][item_id]["reasons"],
+            )
+
+        consistent = [
+            {**evidence[0], "excerpt": "2024年春节档总票房80.16亿元。"},
+            {**evidence[1], "excerpt": "2024年春节档总票房80.16亿元。"},
+        ]
+        result = assess_evidence(profile, consistent)
+        self.assertFalse(result["conflict"])
+        self.assertEqual(result["accepted_ids"], ["E1", "E2"])
 
 
 if __name__ == "__main__":

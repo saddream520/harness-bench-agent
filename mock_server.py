@@ -512,7 +512,10 @@ class MockHandler(BaseHTTPRequestHandler):
                     "role": "assistant",
                     "content": None,
                     "tool_calls": [
-                        _finish_call("平台能力测试通过：已注册 observe。", [])
+                        _finish_call(
+                            "平台能力测试通过：知乎已注册 find 与 observe。",
+                            [],
+                        )
                     ],
                 }
             finish_reason = "tool_calls"

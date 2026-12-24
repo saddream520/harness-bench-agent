@@ -200,6 +200,21 @@ class _NoNumberPageWeb(_FakeWeb):
         }
 
 
+class _ConflictingPageWeb(_FakeWeb):
+    def fetch_detail(
+        self, url: str, max_chars: int, as_of: str
+    ) -> dict[str, object]:
+        value = "80.16" if "news.example.com" in url else "80.51"
+        return {
+            "url": url,
+            "status": 200,
+            "title": "2024年春节档总票房",
+            "published_at": "2024-02-18",
+            "content": f"2024年春节档总票房{value}亿元。",
+            "source": "direct",
+        }
+
+
 class _TerminalWeb:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
@@ -344,6 +359,44 @@ class ResearchRunTests(unittest.TestCase):
         self.assertIn("正文未包含所求数值", fetched[0]["acceptance_reasons"])
         self.assertTrue(
             any("证据验收未通过" in gap for gap in payload["gaps"])
+        )
+
+    def test_conflicting_sources_block_ready_and_are_reported(self) -> None:
+        rows = [
+            {
+                "title": "2024年春节档票房80.16亿元创新高",
+                "url": "https://news.example.com/a",
+                "snippet": "2024年春节档总票房80.16亿元。",
+            },
+            {
+                "title": "2024年春节档票房80.51亿元收官",
+                "url": "https://www.163.com/b",
+                "snippet": "2024年春节档总票房80.51亿元。",
+            },
+        ]
+        engine = ResearchEngine(_ConflictingPageWeb(rows))  # type: ignore[arg-type]
+        payload = json.loads(
+            engine.run(
+                "2024年春节档票房是多少",
+                as_of="2024-02-18",
+                max_results=4,
+                open_pages=2,
+            )
+        )
+        self.assertEqual(payload["status"], "partial")
+        self.assertTrue(payload["conflict"])
+        self.assertEqual(payload["coverage"]["accepted_count"], 0)
+        self.assertTrue(payload["conflicts"])
+        fetched = [item for item in payload["evidence"] if item["fetched"]]
+        self.assertEqual(len(fetched), 2)
+        for item in fetched:
+            self.assertFalse(item["accepted"])
+            self.assertIn(
+                "不同来源的同一指标数值冲突",
+                item["acceptance_reasons"],
+            )
+        self.assertTrue(
+            any("数值冲突" in gap for gap in payload["gaps"])
         )
 
     def test_terminal_provider_error_blocks_later_jobs(self) -> None:

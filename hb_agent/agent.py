@@ -14,7 +14,7 @@ from .evidence import (
     commitment_review_enabled,
 )
 from .llm import LLMClient, ModelError
-from .prompt import SYSTEM_PROMPT, initial_user_message
+from .prompt import build_system_prompt, initial_user_message
 from .tools import (
     TOOL_SCHEMAS,
     ToolError,
@@ -187,8 +187,13 @@ class Agent:
             except ValueError:
                 max_steps = 40
         self.max_steps = max(1, min(int(max_steps), 200))
+        platform_guidance = ""
+        registry = getattr(toolbox, "platform_registry", None)
+        builder = getattr(registry, "prompt_guidance", None)
+        if callable(builder):
+            platform_guidance = builder()
         self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": build_system_prompt(platform_guidance)},
             {"role": "user", "content": initial_content},
         ]
         self.before = snapshot_files(self.cwd)
@@ -203,6 +208,12 @@ class Agent:
 
     def _remaining_to_deadline(self) -> float:
         return self.deadline - self._clock()
+
+    def _tool_schemas(self) -> list[dict[str, Any]]:
+        getter = getattr(self.toolbox, "tool_schemas", None)
+        if callable(getter):
+            return getter()
+        return TOOL_SCHEMAS
 
     def _auto_candidates(self) -> list[tuple[Path, str]]:
         return auto_output_candidates(
@@ -307,7 +318,7 @@ class Agent:
         try:
             message = self.llm.chat(
                 self.messages,
-                TOOL_SCHEMAS,
+                self._tool_schemas(),
                 timeout=max(1.0, remaining - 1.0),
                 deadline=self.deadline - 0.5,
                 max_attempts=1,
@@ -378,7 +389,7 @@ class Agent:
             try:
                 message = self.llm.chat(
                     self.messages,
-                    TOOL_SCHEMAS,
+                    self._tool_schemas(),
                     deadline=self.final_deadline,
                 )
             except ModelError as exc:

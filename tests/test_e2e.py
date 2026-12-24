@@ -254,7 +254,10 @@ class AgentEndToEndTests(unittest.TestCase):
     def test_platform_tool_capabilities(self) -> None:
         proc, cwd = self.run_agent("平台测试：请查看当前支持的平台能力。")
         result, _stdout, _stderr = self.assert_success(proc, cwd)
-        self.assertEqual(result["answer"], "平台能力测试通过：已注册 observe。")
+        self.assertEqual(
+            result["answer"],
+            "平台能力测试通过：知乎已注册 find 与 observe。",
+        )
         records = [
             json.loads(line)
             for line in Path(result["trace"]).read_text("utf-8").splitlines()
@@ -269,7 +272,7 @@ class AgentEndToEndTests(unittest.TestCase):
         self.assertEqual(payload["action"], "capabilities")
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["platform"], "zhihu")
-        self.assertEqual(payload["platforms"][0]["actions"], ["observe"])
+        self.assertEqual(payload["platforms"][0]["actions"], ["find", "observe"])
 
     def test_commitment_review_rewrites_hedged_finish(self) -> None:
         proc, cwd = self.run_agent("结论承诺审查测试：请给出简短结论。")

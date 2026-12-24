@@ -9,12 +9,13 @@ actually satisfy that profile before the research engine may call its result
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
 from .timeutil import normalize_date
-from .webtools import query_terms
+from .webtools import query_terms, real_url
 
 
 _OFFICIAL_HOST_SUFFIXES = (
@@ -74,6 +75,280 @@ _HOST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SCALE_PREFIXES = (
+    ("万亿", 1e12),
+    ("十亿", 1e9),
+    ("千万", 1e7),
+    ("百万", 1e6),
+    ("亿", 1e8),
+    ("万", 1e4),
+    ("千", 1e3),
+    ("百", 1e2),
+)
+_CURRENCY_UNITS = {
+    "美元": "USD",
+    "美金": "USD",
+    "usd": "USD",
+    "港元": "HKD",
+    "港币": "HKD",
+    "hkd": "HKD",
+    "人民币": "CNY",
+    "元": "CNY",
+    "rmb": "CNY",
+    "cny": "CNY",
+    "欧元": "EUR",
+    "eur": "EUR",
+    "日元": "JPY",
+    "jpy": "JPY",
+    "英镑": "GBP",
+    "gbp": "GBP",
+}
+_COUNT_UNITS = {
+    "个",
+    "人",
+    "名",
+    "位",
+    "家",
+    "次",
+    "条",
+    "项",
+    "部",
+    "篇",
+    "张",
+    "所",
+    "辆",
+    "台",
+    "架",
+    "户",
+    "只",
+    "座",
+    "件",
+    "套",
+    "本",
+    "首",
+    "倍",
+    "场",
+    "票",
+    "人次",
+    "轮",
+    "封",
+    "份",
+    "笔",
+    "股",
+}
+_PERCENT_UNITS = {"%", "％", "个百分点", "百分点"}
+_NUMBER_TOKEN = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_DATE_MASK_PATTERNS = (
+    re.compile(
+        r"(?:19|20)\d{2}\s*年"
+        r"(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?"
+    ),
+    re.compile(
+        r"(?:19|20)\d{2}\s*[-/.]\s*\d{1,2}(?:\s*[-/.]\s*\d{1,2})?"
+    ),
+    re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]"),
+)
+_CLAUSE_BREAKS = "。！？!?；;\n，,"
+
+
+def _build_unit_tokens() -> list[str]:
+    tokens = set(_CURRENCY_UNITS) | set(_COUNT_UNITS) | set(_PERCENT_UNITS)
+    for prefix, _factor in _SCALE_PREFIXES:
+        tokens.add(prefix)
+        for base in set(_CURRENCY_UNITS) | set(_COUNT_UNITS):
+            tokens.add(prefix + base)
+    return sorted(tokens, key=lambda item: (-len(item), item))
+
+
+_UNIT_ALTERNATIVES = "|".join(
+    re.escape(token) for token in _build_unit_tokens()
+)
+_QUESTION_UNIT_RE = re.compile(
+    rf"(?:多少|几)\s*(?P<unit>{_UNIT_ALTERNATIVES})", re.IGNORECASE
+)
+_NUMERIC_CLAIM_RE = re.compile(
+    rf"(?<![\d.,])(?P<num>{_NUMBER_TOKEN})\s*"
+    rf"(?P<unit>{_UNIT_ALTERNATIVES})",
+    re.IGNORECASE,
+)
+_FALLBACK_TERM_NOISE_RE = re.compile(
+    r"截至|截止到|截止|目前|现在|请问|请|帮我|查询|查一下|"
+    r"是多少|多少|什么|怎么样|如何|吗|呢|[，,。！？!?；;]"
+)
+_TERM_PARTICLES = "的是为在了吗呢和与及或的"
+
+
+def _fallback_query_terms(text: str) -> list[str]:
+    """Recover subject/metric terms when generic query cleaning drops them all."""
+    cleaned = _FALLBACK_TERM_NOISE_RE.sub(" ", _mask_dates(str(text or "")))
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def add(term: str) -> None:
+        value = term.lower()
+        if value and value not in seen:
+            seen.add(value)
+            terms.append(value)
+
+    for token in re.findall(
+        r"[A-Za-z][A-Za-z0-9_.-]*|[\u3400-\u9fff]+", cleaned
+    ):
+        if re.search(r"[\u3400-\u9fff]", token):
+            token = token.strip(_TERM_PARTICLES)
+            if not token:
+                continue
+            if 2 <= len(token) <= 8:
+                add(token)
+            for index in range(len(token) - 1):
+                add(token[index : index + 2])
+        else:
+            add(token)
+    return terms[:32]
+
+
+def _unit_descriptor(raw: Any) -> dict[str, Any] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    normalized = text.replace("％", "%")
+    if normalized in _PERCENT_UNITS:
+        return {
+            "raw": text,
+            "dimension": "percent",
+            "canonical": "percent",
+            "scale": 1.0,
+        }
+    scale = 1.0
+    remainder = normalized
+    for prefix, factor in _SCALE_PREFIXES:
+        if remainder.startswith(prefix):
+            scale = factor
+            remainder = remainder[len(prefix) :]
+            break
+    if not remainder:
+        return {
+            "raw": text,
+            "dimension": "scale",
+            "canonical": "",
+            "scale": scale,
+        }
+    currency = _CURRENCY_UNITS.get(remainder) or _CURRENCY_UNITS.get(
+        remainder.lower()
+    )
+    if currency:
+        return {
+            "raw": text,
+            "dimension": "currency",
+            "canonical": currency,
+            "scale": scale,
+        }
+    if remainder in _COUNT_UNITS:
+        return {
+            "raw": text,
+            "dimension": "count",
+            "canonical": remainder,
+            "scale": scale,
+        }
+    return None
+
+
+def _units_compatible(
+    expected: dict[str, Any], claim: dict[str, Any]
+) -> bool:
+    expected_dimension = expected.get("dimension")
+    claim_dimension = claim.get("dimension")
+    if expected_dimension == "percent":
+        return claim_dimension == "percent"
+    if expected_dimension in {"currency", "count"}:
+        return (
+            claim_dimension == expected_dimension
+            and expected.get("canonical") == claim.get("canonical")
+        )
+    if expected_dimension == "scale":
+        return (
+            claim_dimension == "scale"
+            and math.isclose(
+                float(expected.get("scale") or 1.0),
+                float(claim.get("scale") or 1.0),
+                rel_tol=1e-9,
+            )
+        )
+    return False
+
+
+def _mask_dates(text: str) -> str:
+    chars = list(text)
+    for pattern in _DATE_MASK_PATTERNS:
+        for match in pattern.finditer(text):
+            for index in range(match.start(), match.end()):
+                chars[index] = " "
+    return "".join(chars)
+
+
+def _clause_around(text: str, start: int, end: int) -> str:
+    left = 0
+    for char in _CLAUSE_BREAKS:
+        index = text.rfind(char, 0, start)
+        if index >= left:
+            left = index + 1
+    right = len(text)
+    for char in _CLAUSE_BREAKS:
+        index = text.find(char, end)
+        if index != -1 and index < right:
+            right = index
+    return text[left:right].strip()
+
+
+def _extract_numeric_claims(
+    profile: dict[str, Any], text: str
+) -> list[dict[str, Any]]:
+    """Bind numbers to local question terms and an explicit unit string."""
+    raw = str(text or "")
+    terms = [
+        str(term).lower()
+        for term in profile.get("terms", [])
+        if str(term)
+    ]
+    if not raw or not terms:
+        return []
+    masked = _mask_dates(raw)
+    claims: list[dict[str, Any]] = []
+    seen: set[tuple[float, str]] = set()
+    for match in _NUMERIC_CLAIM_RE.finditer(masked):
+        number_text = match.group("num")
+        unit = _unit_descriptor(match.group("unit"))
+        if unit is None:
+            continue
+        try:
+            value = float(number_text.replace(",", ""))
+        except ValueError:
+            continue
+        clause = _clause_around(raw, match.start(), match.end())
+        lowered_clause = clause.lower()
+        matched_terms = [term for term in terms if term in lowered_clause]
+        if not matched_terms:
+            continue
+        dedupe = (round(value, 6), unit["raw"])
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        claims.append(
+            {
+                "value": value,
+                "value_text": number_text,
+                "unit": unit["raw"],
+                "unit_dimension": unit["dimension"],
+                "unit_canonical": unit["canonical"],
+                "unit_scale": unit["scale"],
+                "normalized_value": value * float(unit["scale"]),
+                "context": clause[:240],
+                "matched_terms": matched_terms[:12],
+            }
+        )
+        if len(claims) >= 20:
+            break
+    return claims
+
 
 def _host_from_url(url: str) -> str:
     try:
@@ -122,9 +397,26 @@ def build_profile(
     terms = query_terms(core_text or question_text)
     if not terms:
         terms = query_terms(question_text)
+    if not terms:
+        terms = _fallback_query_terms(core_text or question_text)
     platform_set = tuple(
         str(item or "").strip().lower() for item in platforms if str(item or "").strip()
     )
+    expected_units: list[dict[str, Any]] = []
+    seen_units: set[tuple[Any, ...]] = set()
+    for match in _QUESTION_UNIT_RE.finditer(question_text):
+        unit = _unit_descriptor(match.group("unit"))
+        if unit is None:
+            continue
+        key = (
+            unit["dimension"],
+            unit["canonical"],
+            unit["scale"],
+        )
+        if key in seen_units:
+            continue
+        seen_units.add(key)
+        expected_units.append(unit)
     return {
         "question": question_text,
         "core": core_text,
@@ -135,6 +427,7 @@ def build_profile(
         "requires_numeric": bool(_NUMERIC_FIELD_RE.search(question_text)),
         "requires_date": bool(_DATE_FIELD_RE.search(question_text)),
         "requires_authoritative": bool(_AUTHORITATIVE_RE.search(question_text)),
+        "expected_units": expected_units,
     }
 
 
@@ -153,11 +446,18 @@ def content_checks(profile: dict[str, Any], text: str) -> dict[str, Any]:
     number_text = re.sub(
         r"(?:19|20)\d{2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}", " ", number_text
     )
+    numeric_claims = (
+        _extract_numeric_claims(profile, raw)
+        if profile.get("requires_numeric")
+        else []
+    )
     return {
         "subject_match": bool(subject_match),
         "term_hits": hits[:20],
         "has_number": bool(re.search(r"\d", number_text)),
         "has_date": bool(_DATE_IN_TEXT_RE.search(raw)),
+        "numeric_claims": numeric_claims,
+        "has_unit": bool(numeric_claims),
     }
 
 
@@ -230,13 +530,49 @@ def _cutoff_verdict(
         return True, ""
     published = normalize_date(str(item.get("published_at") or ""))
     snapshot = _snapshot_date(item.get("archive_snapshot"))
-    if published and published <= as_of:
-        return True, ""
-    if snapshot and snapshot <= as_of:
-        return True, ""
-    if published or snapshot:
+    observed = normalize_date(str(item.get("observed_at") or ""))
+    for date_value in (published, snapshot, observed):
+        if date_value and date_value <= as_of:
+            return True, ""
+    if published or snapshot or observed:
         return False, "可核验日期晚于截止日且无合规历史快照"
     return False, "缺少可核验的发布日期或历史快照"
+
+
+def _observed_date(item: dict[str, Any]) -> str:
+    for key in ("observed_at", "published_at"):
+        normalized = normalize_date(str(item.get(key) or ""))
+        if normalized:
+            return normalized
+    return _snapshot_date(item.get("archive_snapshot"))
+
+
+def _source_url(item: dict[str, Any]) -> str:
+    return real_url(
+        str(item.get("url") or item.get("source_url") or "")
+    )
+
+
+def _claim_unit(claim: dict[str, Any]) -> dict[str, Any] | None:
+    parsed = _unit_descriptor(claim.get("unit"))
+    if parsed is not None:
+        return parsed
+    dimension = str(claim.get("unit_dimension") or "")
+    if not dimension:
+        return None
+    return {
+        "raw": str(claim.get("unit") or ""),
+        "dimension": dimension,
+        "canonical": str(claim.get("unit_canonical") or ""),
+        "scale": float(claim.get("unit_scale") or 1.0),
+    }
+
+
+def _pretty_value(value: float) -> int | float:
+    rounded = round(float(value), 6)
+    if rounded == int(rounded):
+        return int(rounded)
+    return rounded
 
 
 def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
@@ -245,13 +581,61 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
     checks = item.get("content_checks")
     if not isinstance(checks, dict) or not checks:
         checks = content_checks(profile, _item_text(item))
+    elif profile.get("requires_numeric") and not isinstance(
+        checks.get("numeric_claims"), list
+    ):
+        recomputed = content_checks(profile, _item_text(item))
+        checks = dict(checks)
+        checks["numeric_claims"] = recomputed.get("numeric_claims", [])
+        checks["has_unit"] = recomputed.get("has_unit", False)
     fetched = bool(item.get("fetched"))
     if not fetched:
         reasons.append("未取得原文正文")
     if not checks.get("subject_match"):
         reasons.append("正文未命中检索主体")
-    if profile.get("requires_numeric") and not checks.get("has_number"):
-        reasons.append("正文未包含所求数值")
+    numeric_claims: list[dict[str, Any]] = []
+    observed_date = _observed_date(item)
+    if profile.get("requires_numeric"):
+        raw_claims = checks.get("numeric_claims")
+        claims = raw_claims if isinstance(raw_claims, list) else []
+        expected_units = profile.get("expected_units") or []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            unit = _claim_unit(claim)
+            if unit is None:
+                continue
+            if expected_units and not any(
+                _units_compatible(expected, unit)
+                for expected in expected_units
+                if isinstance(expected, dict)
+            ):
+                continue
+            normalized = dict(claim)
+            normalized.update(
+                {
+                    "unit": unit["raw"],
+                    "unit_dimension": unit["dimension"],
+                    "unit_canonical": unit["canonical"],
+                    "unit_scale": unit["scale"],
+                }
+            )
+            try:
+                normalized["normalized_value"] = float(
+                    claim.get("value", 0) or 0
+                ) * float(unit["scale"])
+            except (TypeError, ValueError):
+                normalized["normalized_value"] = 0.0
+            numeric_claims.append(normalized)
+        if not numeric_claims:
+            if claims:
+                reasons.append("正文数字与题目所问单位不一致")
+            else:
+                reasons.append("正文未包含所求数值")
+        if not observed_date:
+            reasons.append("缺少可核验的观测日期")
+        if not _source_url(item):
+            reasons.append("缺少可核验的来源 URL")
     if profile.get("requires_date") and not checks.get("has_date"):
         reasons.append("正文未包含所求日期")
     domain = _item_domain(item)
@@ -265,6 +649,9 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
         "accepted": not reasons,
         "reasons": reasons,
         "domain": domain,
+        "observed_at": observed_date,
+        "source_url": _source_url(item),
+        "numeric_claims": numeric_claims,
     }
 
 
@@ -273,13 +660,90 @@ def assess_evidence(
 ) -> dict[str, Any]:
     """Assess a list of research evidence items collectively."""
     items: dict[str, dict[str, Any]] = {}
-    accepted_ids: list[str] = []
-    accepted_domains: set[str] = set()
-    rejected_reasons: dict[str, int] = {}
     for index, item in enumerate(evidence, start=1):
         verdict = assess_item(profile, item)
         item_id = str(item.get("id") or f"E{index}")
         items[item_id] = verdict
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for item_id, verdict in items.items():
+        if not verdict.get("accepted"):
+            continue
+        for claim in verdict.get("numeric_claims") or []:
+            if not isinstance(claim, dict):
+                continue
+            dimension = str(claim.get("unit_dimension") or "")
+            canonical = str(claim.get("unit_canonical") or "")
+            key = (dimension, canonical)
+            group = groups.setdefault(
+                key,
+                {
+                    "unit": str(claim.get("unit") or canonical or dimension),
+                    "items": {},
+                },
+            )
+            try:
+                value = float(claim.get("normalized_value"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value):
+                continue
+            group["items"].setdefault(item_id, []).append(value)
+
+    conflicts: list[dict[str, Any]] = []
+    conflicting_ids: set[str] = set()
+    for (_dimension, _canonical), group in groups.items():
+        values_by_item: dict[str, list[float]] = group["items"]
+        item_ids = list(values_by_item)
+        if len(item_ids) < 2:
+            continue
+        conflict = False
+        for left_index, left_id in enumerate(item_ids):
+            for right_id in item_ids[left_index + 1 :]:
+                overlap = any(
+                    math.isclose(
+                        left,
+                        right,
+                        rel_tol=1e-6,
+                        abs_tol=1e-9,
+                    )
+                    for left in values_by_item[left_id]
+                    for right in values_by_item[right_id]
+                )
+                if not overlap:
+                    conflict = True
+                    break
+            if conflict:
+                break
+        if not conflict:
+            continue
+        sources = []
+        for item_id in item_ids:
+            verdict = items[item_id]
+            sources.append(
+                {
+                    "id": item_id,
+                    "values": [
+                        _pretty_value(value)
+                        for value in sorted(set(values_by_item[item_id]))
+                    ],
+                    "domain": verdict.get("domain", ""),
+                    "source_url": verdict.get("source_url", ""),
+                }
+            )
+        conflicts.append({"unit": group["unit"], "sources": sources})
+        conflicting_ids.update(item_ids)
+    for item_id in conflicting_ids:
+        verdict = items[item_id]
+        if verdict.get("accepted"):
+            verdict["accepted"] = False
+            reason = "不同来源的同一指标数值冲突"
+            if reason not in verdict["reasons"]:
+                verdict["reasons"].append(reason)
+
+    accepted_ids: list[str] = []
+    accepted_domains: set[str] = set()
+    rejected_reasons: dict[str, int] = {}
+    for item_id, verdict in items.items():
         if verdict["accepted"]:
             accepted_ids.append(item_id)
             if verdict["domain"]:
@@ -292,4 +756,6 @@ def assess_evidence(
         "accepted_domains": sorted(accepted_domains),
         "items": items,
         "rejected_reason_counts": rejected_reasons,
+        "conflict": bool(conflicts),
+        "conflicts": conflicts,
     }

@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import re
 import math
+import re
+from collections import deque
 from datetime import datetime
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
-from .timeutil import extract_date_from_text, normalize_date
+from .timeutil import extract_date_from_text, normalize_date, today_iso
 from .webtools import WebClient, WebError, _clean_text, real_url
 
 PLATFORM_ALIASES = {
@@ -352,6 +353,174 @@ def search_zhihu(
     return rows[:max_results]
 
 
+def parse_zhihu_people_payload(
+    data: Any, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Extract public Zhihu profile candidates from a search payload."""
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    queue: deque[Any] = deque([data])
+    while queue and len(results) < limit:
+        current = queue.popleft()
+        if isinstance(current, list):
+            queue.extend(current)
+            continue
+        if not isinstance(current, dict):
+            continue
+        obj = current.get("object")
+        candidate = obj if isinstance(obj, dict) else current
+        kind = str(
+            candidate.get("type")
+            or candidate.get("user_type")
+            or current.get("type")
+            or ""
+        ).lower()
+        url = str(candidate.get("url") or current.get("url") or "")
+        match = re.search(
+            r"zhihu\.com/(?:people|org|members)/([^/?#]+)", url
+        )
+        token = str(
+            candidate.get("url_token")
+            or candidate.get("id")
+            or (match.group(1) if match else "")
+        ).strip()
+        is_profile = kind in {"people", "user", "org"} or bool(match) or (
+            bool(candidate.get("url_token")) and bool(candidate.get("name"))
+        )
+        name = _clean_text(candidate.get("name") or candidate.get("title") or "")
+        if is_profile and token and name and token not in seen:
+            seen.add(token)
+            is_org = kind == "org" or "/org/" in url
+            canonical = (
+                f"https://www.zhihu.com/org/{token}"
+                if is_org
+                else f"https://www.zhihu.com/people/{token}"
+            )
+            description = _clean_text(
+                candidate.get("headline")
+                or candidate.get("description")
+                or candidate.get("excerpt")
+                or ""
+            )
+            row: dict[str, Any] = {
+                "id": token,
+                "name": name,
+                "url": canonical,
+            }
+            if description:
+                row["description"] = description[:400]
+            verified = candidate.get("is_verified", candidate.get("verified"))
+            if isinstance(verified, bool):
+                row["verified"] = verified
+            results.append(row)
+        for value in current.values():
+            if isinstance(value, (dict, list)):
+                queue.append(value)
+    return results[:limit]
+
+
+def find_zhihu_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Locate public Zhihu profiles without bypassing login or captcha.
+
+    The native people-search endpoint is tried first.  When it is blocked or
+    returns nothing, the adapter uses the existing public search pipeline with
+    a site-restricted query and only accepts canonical profile URLs.
+    """
+    query_text = _clean_text(query)
+    if not query_text:
+        raise WebError("知乎 find 需要非空 query")
+    try:
+        limit_value = max(1, min(int(limit), 10))
+    except (TypeError, ValueError):
+        limit_value = 5
+    errors: list[str] = []
+    native_succeeded = False
+    try:
+        data = _request_json(
+            client,
+            "GET",
+            client.zhihu_search_url,
+            name="知乎搜索",
+            params={
+                "t": "people",
+                "q": query_text,
+                "correction": 1,
+                "offset": 0,
+                "limit": min(10, max(5, limit_value * 2)),
+                "lc_idx": 0,
+                "show_all_topics": 0,
+            },
+            headers={
+                "Referer": (
+                    "https://www.zhihu.com/search?type=people&q="
+                    + quote_plus(query_text)
+                ),
+                "Accept": "application/json, text/plain, */*",
+            },
+            timeout=client.search_timeout,
+        )
+        native_succeeded = True
+        native = parse_zhihu_people_payload(data, limit_value)
+        if native:
+            return native
+    except WebError as exc:
+        errors.append(str(exc))
+
+    search_succeeded = False
+    try:
+        detail = client.search_detailed(
+            f"site:zhihu.com/people {query_text}",
+            max_results=min(10, max(5, limit_value * 2)),
+        )
+        search_succeeded = True
+    except Exception as exc:  # noqa: BLE001 - map search failures to WebError
+        errors.append(f"{type(exc).__name__}: {exc}")
+        detail = {}
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    rows = detail.get("results") if isinstance(detail, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        raw_url = real_url(row.get("url"))
+        if not raw_url:
+            continue
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if not (host == "zhihu.com" or host.endswith(".zhihu.com")):
+            continue
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) < 2 or parts[0] not in {"people", "org"}:
+            continue
+        token = parts[1]
+        if token in seen:
+            continue
+        seen.add(token)
+        title = _clean_text(row.get("title") or "")
+        for suffix in (" - 知乎", "—知乎", " | 知乎"):
+            if title.endswith(suffix):
+                title = title[: -len(suffix)].strip()
+        candidates.append(
+            {
+                "id": token,
+                "name": title or token,
+                "url": f"https://www.zhihu.com/{parts[0]}/{token}",
+                "description": _clean_text(row.get("snippet") or "")[:400],
+            }
+        )
+        if len(candidates) >= limit_value:
+            break
+    if candidates:
+        return candidates
+    if native_succeeded or search_succeeded:
+        return []
+    if errors:
+        raise WebError("知乎 find 未取得候选: " + "；".join(errors[:2]))
+    return []
+
+
 def _weibo_mblog_row(mblog: dict[str, Any]) -> dict[str, str]:
     text = _clean_text(mblog.get("text") or mblog.get("longText") or "")
     user = mblog.get("user") if isinstance(mblog.get("user"), dict) else {}
@@ -594,8 +763,17 @@ def format_bilibili_view(
         ("share", "分享"),
         ("like", "点赞"),
     )
+    stat_units = {
+        "view": "次",
+        "danmaku": "条",
+        "reply": "条",
+        "favorite": "个",
+        "coin": "个",
+        "share": "次",
+        "like": "个",
+    }
     stats = [
-        f"{label}: {stat[key]}"
+        f"{label}: {stat[key]} {stat_units.get(key, '个')}"
         for key, label in stat_names
         if stat.get(key) is not None
     ]
@@ -614,10 +792,14 @@ def format_bilibili_view(
         "content": "\n".join(lines),
         "content_type": "text/plain",
         "source": "bilibili-api",
+        "observed_at": today_iso(),
     }
     if metrics:
         page["metrics"] = metrics
         page["metric_labels"] = metric_labels
+        page["metric_units"] = {
+            key: stat_units.get(key, "个") for key in metrics
+        }
     return page
 
 
@@ -704,12 +886,23 @@ def format_zhihu_member(
         ("感谢数", "thanks_count"),
         ("收藏数", "favlists_count"),
     ]
+    units = {
+        "answer_count": "个",
+        "question_count": "个",
+        "articles_count": "篇",
+        "follower_count": "人",
+        "followers_count": "人",
+        "following_count": "个",
+        "voteup_count": "个",
+        "thanks_count": "个",
+        "favlists_count": "个",
+    }
     seen_labels: set[str] = set()
     for label, key in fields:
         if label in seen_labels or body.get(key) is None:
             continue
         seen_labels.add(label)
-        lines.append(f"{label}: {body.get(key)}")
+        lines.append(f"{label}: {body.get(key)} {units.get(key, '个')}")
     headline = _clean_text(body.get("headline") or "")
     description = _clean_text(body.get("description") or "")
     if headline:
@@ -727,10 +920,14 @@ def format_zhihu_member(
         "content": "\n".join(lines),
         "content_type": "text/plain",
         "source": "zhihu-api",
+        "observed_at": today_iso(),
     }
     if metrics:
         page["metrics"] = metrics
         page["metric_labels"] = metric_labels
+        page["metric_units"] = {
+            key: units.get(key, "个") for key in metrics
+        }
     return page
 
 
@@ -794,13 +991,18 @@ def format_weibo_status(
     ident = str(body.get("id") or body.get("mid") or body.get("idstr") or "")
     canonical = f"https://m.weibo.cn/detail/{ident}" if ident else url
     stats = []
+    stat_units = {
+        "reposts_count": "次",
+        "comments_count": "条",
+        "attitudes_count": "个",
+    }
     for key, label in (
         ("reposts_count", "转发"),
         ("comments_count", "评论"),
         ("attitudes_count", "赞"),
     ):
         if body.get(key) is not None:
-            stats.append(f"{label}: {body[key]}")
+            stats.append(f"{label}: {body[key]} {stat_units.get(key, '个')}")
     lines = [f"# 微博（{user_name or '未知用户'}）", f"URL: {canonical}"]
     if user_name:
         lines.append(f"作者: {user_name}")
@@ -825,10 +1027,14 @@ def format_weibo_status(
         "content": "\n".join(lines),
         "content_type": "text/plain",
         "source": "weibo-api",
+        "observed_at": today_iso(),
     }
     if metrics:
         page["metrics"] = metrics
         page["metric_labels"] = metric_labels
+        page["metric_units"] = {
+            key: stat_units.get(key, "个") for key in metrics
+        }
     return page
 
 
@@ -871,9 +1077,14 @@ def _fetch_weibo_user(
         ("follow_count", "关注"),
         ("statuses_count", "微博数"),
     )
+    user_units = {
+        "followers_count": "人",
+        "follow_count": "个",
+        "statuses_count": "条",
+    }
     for key, label in user_fields:
         if user.get(key) is not None:
-            lines.append(f"{label}: {user[key]}")
+            lines.append(f"{label}: {user[key]} {user_units.get(key, '个')}")
     if description:
         lines.append("简介: " + description)
     metrics, metric_labels = _metrics(user, user_fields)
@@ -885,10 +1096,14 @@ def _fetch_weibo_user(
         "content": "\n".join(lines),
         "content_type": "text/plain",
         "source": "weibo-api",
+        "observed_at": today_iso(),
     }
     if metrics:
         page["metrics"] = metrics
         page["metric_labels"] = metric_labels
+        page["metric_units"] = {
+            key: user_units.get(key, "个") for key in metrics
+        }
     return page
 
 

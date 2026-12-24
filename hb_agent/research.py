@@ -641,6 +641,7 @@ class ResearchEngine:
                     "excerpt": "",
                     "after_cutoff": None,
                     "archive_snapshot": "",
+                    "observed_at": "",
                     "platform": "",
                     "domain": "",
                     "trust": "third-party",
@@ -765,6 +766,9 @@ class ResearchEngine:
                     candidate["url"] = final_url
                 if detail.get("published_at"):
                     candidate["published_at"] = str(detail["published_at"])
+                candidate["observed_at"] = str(
+                    detail.get("observed_at") or today_iso()
+                )
                 if detail.get("title"):
                     fetched_title = _clean_text(detail["title"])
                     if fetched_title and (
@@ -1067,6 +1071,8 @@ class ResearchEngine:
                 item["after_cutoff"] = candidate["after_cutoff"]
             if candidate["archive_snapshot"]:
                 item["archive_snapshot"] = candidate["archive_snapshot"]
+            if candidate.get("observed_at"):
+                item["observed_at"] = candidate["observed_at"]
             if candidate["fetched"]:
                 item["excerpt"] = candidate["excerpt"]
                 if candidate.get("content_checks"):
@@ -1142,6 +1148,22 @@ class ResearchEngine:
             gaps.append(
                 f"证据验收：{accepted_count} 条通过，"
                 f"{len(evidence) - accepted_count} 条未通过"
+            )
+        if gate.get("conflict"):
+            conflict_details: list[str] = []
+            for group in gate.get("conflicts", [])[:3]:
+                values = "；".join(
+                    f"{source.get('id')}={'/'.join(str(value) for value in source.get('values', []))}"
+                    for source in group.get("sources", [])
+                )
+                conflict_details.append(f"{group.get('unit', '')}：{values}")
+            gaps.append(
+                "证据验收：不同来源的同一指标数值冲突"
+                + (
+                    f"（{'｜'.join(conflict_details)}）"
+                    if conflict_details
+                    else ""
+                )
             )
         engine_errors: list[str] = []
         for engine, entry in stats.items():
@@ -1231,6 +1253,7 @@ class ResearchEngine:
             and len(accepted_domains) >= 2
             and not platform_gaps
             and not timed_out
+            and not gate.get("conflict")
         )
         status = "ready" if ready else "partial"
         payload: dict[str, Any] = {
@@ -1254,7 +1277,10 @@ class ResearchEngine:
             "engine_stats": stats,
             "gaps": gaps[:7],
             "next_queries": next_queries,
+            "conflict": bool(gate.get("conflict")),
         }
+        if gate.get("conflict"):
+            payload["conflicts"] = gate.get("conflicts", [])[:5]
         if engine_errors:
             payload["engine_errors"] = engine_errors[:6]
         return json.dumps(payload, ensure_ascii=False)
@@ -1274,6 +1300,8 @@ RESEARCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "结果可能不完整：status=partial 时只按 gaps/next_queries 做一次定向补查，"
                 "status=ready 表示至少有一条已打开原文通过主体、所求数值/日期、"
                 "来源权威性和截止日期验收，且证据覆盖至少两个独立域名；"
+                "数字题还要求证据能绑定主体、指标、数值、单位、观测日期和来源；"
+                "不同来源的同一指标数值冲突时 status=partial 且 conflict=true；"
                 "evidence 中 accepted=false 的条目只能作为检索线索，不能当作已核实事实；"
                 "不要用相同参数反复调用 research；优先打开原始来源，"
                 "不要编造未在证据中出现的事实。"

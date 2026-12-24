@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-SYSTEM_PROMPT = """\
+_SYSTEM_PROMPT_TEMPLATE = """\
 你是一个在本地工作目录中自主完成任务的 CLI Agent。你只能使用提供的工具。
 
 工作方式：
@@ -41,6 +41,9 @@ SYSTEM_PROMPT = """\
     不要求所有事实都有两个独立来源；只有时效数字、争议统计等高风险事实才需要双源。
     来源不完美可以在答案中加保留意见，但不能因此放弃明显占优的最佳候选；
     只有完全没有候选，或同口径证据平局且无法消解时，才说明无法确定。
+    数字题证据必须同时绑定主体、指标、数值、单位、观测日期和可核验来源；
+    正文只出现数字或单位缺失不构成通过；同口径多来源数值冲突时标记为冲突，
+    不得任选一个当作确定值，应按保留冲突或定向补证处理。
     research 返回 status=partial 时，最多根据 gaps/next_queries 做 1 轮定向补查；
     没有新增有效证据、工具重复失败或时间不足就停止，并基于已有最佳候选作答。
     证据足够后立即停止并调用 finish。
@@ -65,9 +68,9 @@ SYSTEM_PROMPT = """\
     period 指标用 aggregation：reported 需要同时带 period_start/period_end 的报告值；
     latest/first/max/min/sum/average/count 需要覆盖整个期间的 series_coverage；
     basis=changes 只用于 sum/average/count/max/min，且需要完整 changes_coverage。
-    平台当前数据优先用 platform 工具：capabilities 看平台能力，find 定位候选对象，
-    observe 读取公开结构化指标；status=ok 才可作为证据，ambiguous 先按名称/认证/URL 辨明，
-    needs_auth/unsupported/rate_limited/unavailable 不得重复同一调用，按 fallback 换路。
+    平台当前数据优先用 platform 工具；能力声明与 tool schema 均由本次平台适配器
+    注册表实际注册结果生成：
+__PLATFORM_GUIDANCE__
     也可用 history 的 source_url + metric 读取（与 platform 共享同一平台适配层）；
     这些观测只是今天的当前读数，不能当历史快照，需和已有历史读数/变化一起交给 history 推导。
     大量变化记录先用 run_python 写成 JSON 文件，再通过 history 的 input_file 传入。
@@ -92,6 +95,22 @@ finish 规则：
 
 注意：密钥、凭据和内部配置不要写入文件、日志或最终回答。
 """
+
+
+def build_system_prompt(platform_guidance: str = "") -> str:
+    """Render the system prompt with registry-derived platform guidance."""
+    guidance = str(platform_guidance or "").strip()
+    if not guidance:
+        guidance = (
+            "当前没有注册可用的平台适配器；不要调用 platform 的 find 或 observe。"
+        )
+    indented = "\n".join(
+        ("    " + line) if line else "" for line in guidance.splitlines()
+    )
+    return _SYSTEM_PROMPT_TEMPLATE.replace("__PLATFORM_GUIDANCE__", indented)
+
+
+SYSTEM_PROMPT = build_system_prompt("")
 
 
 def initial_user_message(prompt: str) -> str:

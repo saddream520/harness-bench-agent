@@ -14,7 +14,8 @@ from hb_agent.platform_registry import (
     PlatformError,
     PlatformRegistry,
 )
-from hb_agent.tools import Toolbox
+from hb_agent.prompt import build_system_prompt
+from hb_agent.tools import ToolError, Toolbox, build_tool_schemas
 
 
 class FakeAdapter(PlatformAdapter):
@@ -110,13 +111,15 @@ class PlatformRegistryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             registry.observe("https://demo.example.com/u", metrics=[""])
 
-    def test_default_registry_uses_legacy_observe_only_adapters(self) -> None:
+    def test_default_registry_registers_only_implemented_actions(self) -> None:
         registry = PlatformRegistry.default(object())
         result = registry.capabilities("知乎")
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["platform"], "zhihu")
-        self.assertEqual(result["platforms"][0]["actions"], ["observe"])
-        find = registry.find("zhihu", "赵泠")
+        self.assertEqual(result["platforms"][0]["actions"], ["find", "observe"])
+        weibo = registry.capabilities("微博")["platforms"][0]
+        self.assertEqual(weibo["actions"], ["observe"])
+        find = registry.find("weibo", "测试账号")
         self.assertEqual(find["status"], "unsupported")
         self.assertEqual(find["candidates"], [])
         self.assertEqual(find["count"], 0)
@@ -208,6 +211,46 @@ class PlatformRegistryTests(unittest.TestCase):
         )
         actions = schema["function"]["parameters"]["properties"]["action"]["enum"]
         self.assertEqual(actions, ["capabilities", "find", "observe"])
+
+    def test_schema_and_prompt_follow_registered_adapter_actions(self) -> None:
+        registry = PlatformRegistry(object())
+        adapter = FakeAdapter()
+        adapter.platform = "obs"
+        adapter.display_name = "观测平台"
+        adapter.aliases = ()
+        adapter.hosts = ("obs.example.com",)
+        adapter.actions = ("observe",)
+        registry.register(adapter)
+
+        guidance = registry.prompt_guidance()
+        self.assertIn("观测平台", guidance)
+        self.assertIn("observe", guidance)
+        self.assertNotIn("find", guidance)
+        prompt = build_system_prompt(guidance)
+        self.assertIn("观测平台", prompt)
+        self.assertNotIn("find", prompt)
+
+        schema = next(
+            item
+            for item in build_tool_schemas(registry)
+            if item["function"]["name"] == "platform"
+        )
+        properties = schema["function"]["parameters"]["properties"]
+        self.assertEqual(
+            properties["action"]["enum"], ["capabilities", "observe"]
+        )
+        self.assertNotIn("query", properties)
+        self.assertIn("obs", properties["platform"]["description"])
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            toolbox = Toolbox(Path(temp_dir))
+            toolbox.platform_registry = registry
+            with self.assertRaises(ToolError) as raised:
+                toolbox.execute(
+                    "platform",
+                    {"action": "find", "platform": "obs", "query": "测试"},
+                )
+        self.assertIn("未实现", str(raised.exception))
 
     def test_legacy_adapter_and_history_share_the_registry(self) -> None:
         page = {

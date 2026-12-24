@@ -19,6 +19,12 @@ PLATFORM_STATUSES = (
     "unavailable",
 )
 
+_ACTION_ORDER = ("find", "observe")
+_ACTION_LABELS = {
+    "find": "find（查找候选）",
+    "observe": "observe（读取公开指标）",
+}
+
 _FALLBACK_HINTS = {
     "ambiguous": "存在多个候选：按名称、认证标记、简介或 URL 人工辨明，或缩小查询；不要直接猜。",
     "not_found": "未找到候选：换一种精确关键词后最多再试一次；不要反复搜宽泛词。",
@@ -176,6 +182,17 @@ class LegacyPlatformAdapter(PlatformAdapter):
         }
 
 
+class ZhihuPlatformAdapter(LegacyPlatformAdapter):
+    """Zhihu adapter with public profile discovery and legacy observation."""
+
+    actions = ("find", "observe")
+
+    def find(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        from .platforms import find_zhihu_candidates
+
+        return find_zhihu_candidates(self.web, query, limit)
+
+
 def _status_from_error(message: str) -> str:
     if _RATE_RE.search(message):
         return "rate_limited"
@@ -261,8 +278,20 @@ class PlatformRegistry:
                     if target == platform and alias != platform
                 )
             )
-            registry.register(
-                LegacyPlatformAdapter(
+            if platform == "zhihu":
+                adapter: PlatformAdapter = ZhihuPlatformAdapter(
+                    web,
+                    platform=platform,
+                    display_name=display[platform],
+                    aliases=aliases,
+                    hosts=tuple(PLATFORM_DOMAINS.get(platform, ())),
+                    notes=(
+                        "原生 find 通过公开搜索定位知乎用户候选；"
+                        "observe 兼容现有平台读取实现，仅支持可识别的 URL 和结构化指标。"
+                    ),
+                )
+            else:
+                adapter = LegacyPlatformAdapter(
                     web,
                     platform=platform,
                     display_name=display[platform],
@@ -273,7 +302,7 @@ class PlatformRegistry:
                         "未实现原生 find 适配器。"
                     ),
                 )
-            )
+            registry.register(adapter)
         return registry
 
     def register(self, adapter: PlatformAdapter) -> None:
@@ -290,6 +319,13 @@ class PlatformRegistry:
         for name in names:
             if name in self._aliases:
                 raise ValueError(f"平台名或别名已被占用: {name}")
+        unsupported = [
+            action for action in adapter.actions if action not in _ACTION_ORDER
+        ]
+        if unsupported:
+            raise ValueError(
+                f"平台适配器声明了未实现的动作: {', '.join(unsupported)}"
+            )
         adapter.platform = platform
         self._adapters[platform] = adapter
         for name in names:
@@ -597,56 +633,163 @@ class PlatformRegistry:
             payload["detail"] = detail.strip()
         return payload
 
+    def implemented_actions(self) -> list[str]:
+        """Return the actions actually registered by at least one adapter."""
+        actions = [
+            action
+            for action in _ACTION_ORDER
+            if any(action in adapter.actions for adapter in self._adapters.values())
+        ]
+        return ["capabilities", *actions]
 
-PLATFORM_TOOL_SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "platform",
-            "description": (
-                "通用平台公开数据访问接口，不绕过登录、验证码或私有权限。"
-                "capabilities 查看已注册平台、动作和参数；find 在平台内检索候选对象/内容；"
-                "observe 读取对象的公开结构化指标。返回统一 status："
-                "ok/ambiguous/not_found/needs_auth/unsupported/rate_limited/unavailable。"
-                "status=ambiguous 时必须先按名称、认证标记、简介或 URL 辨明目标；"
-                "status 非 ok 时按 fallback 换路或如实说明缺口，不要重复同一失败调用。"
-                "status=ok 的 observe 结果只是本次抓取时点（observed_at）的当前指标，"
-                "可交给 history 做历史推导，不能直接冒充历史值。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["capabilities", "find", "observe"],
-                        "description": "capabilities 查看能力；find 找候选；observe 取公开指标",
-                    },
-                    "platform": {
-                        "type": "string",
-                        "description": "平台名或别名（如 知乎/zhihu、B站/bilibili）；find 必填，observe 在 URL 无法推断平台时提供，capabilities 可作筛选",
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "find 的精确名称、账号或关键词",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10,
-                        "description": "find 最多返回候选数，默认 5",
-                    },
-                    "target": {
-                        "type": "string",
-                        "description": "observe 的目标：平台公开 URL 或适配器支持的对象 ID",
-                    },
-                    "metrics": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "observe 需要的指标名或标签（如 answer_count/回答数）；省略返回全部指标",
-                    },
-                },
-                "required": ["action"],
+    def _platform_catalog(self) -> list[dict[str, Any]]:
+        catalog: list[dict[str, Any]] = []
+        for adapter in self._adapters.values():
+            catalog.append(
+                {
+                    "platform": adapter.platform,
+                    "display_name": adapter.display_name or adapter.platform,
+                    "aliases": list(adapter.aliases),
+                    "actions": [
+                        action
+                        for action in _ACTION_ORDER
+                        if action in adapter.actions
+                    ],
+                }
+            )
+        return catalog
+
+    @staticmethod
+    def _action_catalog_text(catalog: list[dict[str, Any]]) -> str:
+        if not catalog:
+            return "无"
+        parts = []
+        for record in catalog:
+            actions = ", ".join(record["actions"]) or "无"
+            parts.append(
+                f"{record['display_name']}({record['platform']}): {actions}"
+            )
+        return "；".join(parts)
+
+    def prompt_guidance(self) -> str:
+        """Build the system-prompt platform section from registered adapters."""
+        catalog = self._platform_catalog()
+        if not catalog:
+            return (
+                "当前没有注册平台适配器；platform 只能调用 capabilities，"
+                "不要调用 find 或 observe。"
+            )
+        lines = [
+            "platform 工具实际注册能力（由平台适配器注册表生成；只可调用各平台列出的动作）："
+        ]
+        for record in catalog:
+            aliases = "、".join(
+                [record["platform"], *record["aliases"]]
+            )
+            action_text = "、".join(
+                _ACTION_LABELS.get(action, action)
+                for action in record["actions"]
+            ) or "无可用动作"
+            lines.append(
+                f"- {record['display_name']}（{aliases}）：{action_text}"
+            )
+        if any("find" in record["actions"] for record in catalog):
+            lines.append(
+                "- find：向已声明 find 的平台提供 platform 与精确 query"
+                "（limit 可选 1-10），返回候选；ambiguous 时先按名称/认证/URL 辨明。"
+            )
+        if any("observe" in record["actions"] for record in catalog):
+            lines.append(
+                "- observe：向已声明 observe 的平台提供 platform 与 target"
+                "（公开 URL 或对象 ID），metrics 可选；只读取当前时点的公开结构化指标。"
+            )
+        lines.append(
+            "- capabilities 始终可调用；未在平台行中列出的动作会被校验层拒绝，"
+            "不要宣传或调用。status 非 ok 时按 fallback 换路，不重复同一失败调用；"
+            "observe 结果只是 observed_at 的当前读数，不能当历史值。"
+        )
+        return "\n".join(lines)
+
+    def tool_schema(self) -> dict[str, Any]:
+        """Generate the model-facing `platform` tool schema from the registry."""
+        catalog = self._platform_catalog()
+        implemented = [
+            action
+            for action in _ACTION_ORDER
+            if any(action in record["actions"] for record in catalog)
+        ]
+        action_enum = ["capabilities", *implemented]
+        action_labels = ["capabilities 查看能力"]
+        if "find" in implemented:
+            action_labels.append("find 找候选")
+        if "observe" in implemented:
+            action_labels.append("observe 取公开指标")
+        catalog_text = self._action_catalog_text(catalog)
+        description = (
+            "通用平台公开数据访问接口，不绕过登录、验证码或私有权限。"
+            "capabilities 始终可用；当前注册能力由平台适配器注册表生成："
+            f"{catalog_text}。每个平台只能调用其列出的动作，未列出的动作不可调用。"
+        )
+        if "find" in implemented:
+            description += (
+                "find 返回候选列表；1 个候选为 ok、多个为 ambiguous、0 个为 not_found，"
+                "ambiguous 时必须先按名称、认证标记、简介或 URL 辨明目标。"
+            )
+        if "observe" in implemented:
+            description += (
+                "observe 返回 observed_at 时点的当前结构化指标，可交给 history 推导，"
+                "不能直接冒充历史值。"
+            )
+        description += (
+            "统一 status："
+            + "/".join(PLATFORM_STATUSES)
+            + "；status 非 ok 时按 fallback 换路或如实说明缺口，不要重复同一失败调用。"
+        )
+        properties: dict[str, Any] = {
+            "action": {
+                "type": "string",
+                "enum": action_enum,
+                "description": "；".join(action_labels),
             },
-        },
-    }
-]
+            "platform": {
+                "type": "string",
+                "description": (
+                    "平台名或别名。当前平台及动作：" + catalog_text + "。"
+                    "find 必填；observe 在 target 无法推断平台时提供；"
+                    "capabilities 可省略或用于筛选平台。"
+                ),
+            },
+        }
+        if "find" in implemented:
+            properties["query"] = {
+                "type": "string",
+                "description": "find 的精确名称、账号或关键词",
+            }
+            properties["limit"] = {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "description": "find 最多返回候选数，默认 5",
+            }
+        if "observe" in implemented:
+            properties["target"] = {
+                "type": "string",
+                "description": "observe 的目标：平台公开 URL 或适配器支持的对象 ID",
+            }
+            properties["metrics"] = {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "observe 需要的指标名或标签（如 answer_count/回答数）；省略返回全部指标",
+            }
+        return {
+            "type": "function",
+            "function": {
+                "name": "platform",
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": ["action"],
+                },
+            },
+        }
