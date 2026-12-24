@@ -71,6 +71,8 @@ class PlatformAdapter:
     aliases: tuple[str, ...] = ()
     hosts: tuple[str, ...] = ()
     actions: tuple[str, ...] = ()
+    target_kinds: tuple[str, ...] = ()
+    observe_metrics: tuple[str, ...] = ()
     credential = "unknown"
     notes = ""
 
@@ -84,6 +86,8 @@ class PlatformAdapter:
             "aliases": list(self.aliases),
             "hosts": list(self.hosts),
             "actions": list(self.actions),
+            "target_kinds": list(self.target_kinds),
+            "observe_metrics": list(self.observe_metrics),
             "credential": self.credential,
             "notes": self.notes,
         }
@@ -164,6 +168,12 @@ class LegacyPlatformAdapter(PlatformAdapter):
             for key in numeric
             if key in labels and isinstance(labels[key], str)
         }
+        raw_units = page.get("metric_units")
+        units = {
+            key: value.strip()
+            for key, value in raw_units.items()
+            if key in numeric and isinstance(value, str) and value.strip()
+        } if isinstance(raw_units, dict) else {}
         page_url = str(page.get("url") or url)
         observed_at = page.get("observed_at")
         if not isinstance(observed_at, str) or not observed_at.strip():
@@ -176,6 +186,7 @@ class LegacyPlatformAdapter(PlatformAdapter):
             "target": target_payload,
             "metrics": numeric,
             "metric_labels": label_subset,
+            "metric_units": units,
             "source": str(page.get("source") or "platform"),
             "source_url": page_url,
             "observed_at": observed_at.strip(),
@@ -186,11 +197,85 @@ class ZhihuPlatformAdapter(LegacyPlatformAdapter):
     """Zhihu adapter with public profile discovery and legacy observation."""
 
     actions = ("find", "observe")
+    target_kinds = ("user", "answer", "question", "article")
+    observe_metrics = (
+        "answer_count",
+        "question_count",
+        "articles_count",
+        "follower_count",
+        "following_count",
+        "voteup_count",
+        "thanks_count",
+        "favlists_count",
+    )
 
     def find(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         from .platforms import find_zhihu_candidates
 
         return find_zhihu_candidates(self.web, query, limit)
+
+
+class WeiboPlatformAdapter(LegacyPlatformAdapter):
+    """Weibo adapter with public user discovery and legacy observation."""
+
+    actions = ("find", "observe")
+    target_kinds = ("user", "status")
+    observe_metrics = (
+        "followers_count",
+        "follow_count",
+        "statuses_count",
+        "reposts_count",
+        "comments_count",
+        "attitudes_count",
+    )
+
+    def find(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        from .platforms import find_weibo_candidates
+
+        return find_weibo_candidates(self.web, query, limit)
+
+
+class BilibiliPlatformAdapter(LegacyPlatformAdapter):
+    """Bilibili adapter with public video discovery and legacy observation."""
+
+    actions = ("find", "observe")
+    target_kinds = ("video",)
+    observe_metrics = ("view", "danmaku", "reply", "favorite", "coin", "share", "like")
+
+    def find(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        from .platforms import find_bilibili_candidates
+
+        return find_bilibili_candidates(self.web, query, limit)
+
+
+class FindOnlyPlatformAdapter(PlatformAdapter):
+    """Search-backed discovery for platforms without an observation path."""
+
+    actions = ("find",)
+
+    def __init__(
+        self,
+        web: Any,
+        *,
+        platform: str,
+        display_name: str,
+        aliases: tuple[str, ...],
+        hosts: tuple[str, ...],
+        target_kinds: tuple[str, ...],
+        notes: str,
+    ) -> None:
+        super().__init__(web)
+        self.platform = platform
+        self.display_name = display_name
+        self.aliases = aliases
+        self.hosts = hosts
+        self.target_kinds = target_kinds
+        self.notes = notes
+
+    def find(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        from .platforms import find_platform_candidates
+
+        return find_platform_candidates(self.web, self.platform, query, limit)
 
 
 def _status_from_error(message: str) -> str:
@@ -269,8 +354,18 @@ class PlatformRegistry:
             "zhihu": "知乎",
             "weibo": "微博",
             "bilibili": "B站",
+            "weixin": "微信",
+            "douyin": "抖音",
+            "xiaohongshu": "小红书",
+            "toutiao": "头条",
         }
-        for platform in ("zhihu", "weibo", "bilibili"):
+        find_only = {
+            "weixin": ("article",),
+            "douyin": ("video", "note", "user"),
+            "xiaohongshu": ("note", "user"),
+            "toutiao": ("article", "video"),
+        }
+        for platform in display:
             aliases = tuple(
                 sorted(
                     alias
@@ -290,16 +385,41 @@ class PlatformRegistry:
                         "observe 兼容现有平台读取实现，仅支持可识别的 URL 和结构化指标。"
                     ),
                 )
-            else:
-                adapter = LegacyPlatformAdapter(
+            elif platform == "weibo":
+                adapter = WeiboPlatformAdapter(
                     web,
                     platform=platform,
                     display_name=display[platform],
                     aliases=aliases,
                     hosts=tuple(PLATFORM_DOMAINS.get(platform, ())),
                     notes=(
-                        "兼容现有平台读取实现，仅支持其能识别的 URL 类型和结构化指标；"
-                        "未实现原生 find 适配器。"
+                        "find 通过微博公开搜索定位用户候选；"
+                        "observe 兼容现有微博状态与用户读取实现。"
+                    ),
+                )
+            elif platform == "bilibili":
+                adapter = BilibiliPlatformAdapter(
+                    web,
+                    platform=platform,
+                    display_name=display[platform],
+                    aliases=aliases,
+                    hosts=tuple(PLATFORM_DOMAINS.get(platform, ())),
+                    notes=(
+                        "find 通过 Bilibili 公开搜索定位视频候选；"
+                        "observe 兼容现有视频详情读取实现。"
+                    ),
+                )
+            else:
+                adapter = FindOnlyPlatformAdapter(
+                    web,
+                    platform=platform,
+                    display_name=display[platform],
+                    aliases=aliases,
+                    hosts=tuple(PLATFORM_DOMAINS.get(platform, ())),
+                    target_kinds=find_only[platform],
+                    notes=(
+                        "find 通过公开搜索定位候选；未实现该平台的公开指标 observe，"
+                        "不会向模型宣传 observe。"
                     ),
                 )
             registry.register(adapter)
@@ -489,6 +609,9 @@ class PlatformRegistry:
                 ),
                 "url": url,
             }
+            kind = raw.get("kind")
+            if isinstance(kind, str) and kind.strip():
+                candidate["kind"] = kind.strip()
             verified = raw.get("verified")
             if isinstance(verified, bool):
                 candidate["verified"] = verified
@@ -508,6 +631,7 @@ class PlatformRegistry:
                     "description",
                     "snippet",
                     "platform",
+                    "kind",
                 }
             }
             if extras:
@@ -613,6 +737,18 @@ class PlatformRegistry:
                 target_payload[key] = str(target_payload[key])
         if isinstance(target_payload.get("url"), str):
             target_payload["url"] = real_url(target_payload["url"]) or target_payload["url"]
+        raw_units = raw.get("metric_units")
+        selected_units = (
+            {
+                key: value.strip()
+                for key, value in raw_units.items()
+                if key in selected_metrics
+                and isinstance(value, str)
+                and value.strip()
+            }
+            if isinstance(raw_units, dict)
+            else {}
+        )
         observed_at = raw.get("observed_at")
         if not isinstance(observed_at, str) or not observed_at.strip():
             observed_at = today_iso()
@@ -624,10 +760,35 @@ class PlatformRegistry:
             "target": target_payload,
             "metrics": selected_metrics,
             "metric_labels": selected_labels,
+            "metric_units": selected_units,
             "source": str(raw.get("source") or adapter.platform),
             "source_url": str(source_url or target_text),
             "observed_at": observed_at.strip(),
         }
+        from .observations import make_observation
+
+        observations: list[dict[str, Any]] = []
+        for metric_key, metric_value in selected_metrics.items():
+            record = make_observation(
+                subject_id=target_payload.get("id") or target_payload.get("url") or target_text,
+                subject_name=(
+                    target_payload.get("name")
+                    or target_payload.get("id")
+                    or target_text
+                ),
+                metric_key=metric_key,
+                metric_label=selected_labels.get(metric_key, metric_key),
+                value=metric_value,
+                unit=selected_units.get(metric_key, ""),
+                observed_at=observed_at.strip(),
+                source_url=payload["source_url"],
+                source_type=payload["source"],
+                platform=adapter.platform,
+            )
+            if record is not None:
+                observations.append(record)
+        if observations:
+            payload["observations"] = observations
         detail = raw.get("detail")
         if isinstance(detail, str) and detail.strip():
             payload["detail"] = detail.strip()
@@ -655,6 +816,8 @@ class PlatformRegistry:
                         for action in _ACTION_ORDER
                         if action in adapter.actions
                     ],
+                    "target_kinds": list(adapter.target_kinds),
+                    "observe_metrics": list(adapter.observe_metrics),
                 }
             )
         return catalog
@@ -668,6 +831,23 @@ class PlatformRegistry:
             actions = ", ".join(record["actions"]) or "无"
             parts.append(
                 f"{record['display_name']}({record['platform']}): {actions}"
+            )
+        return "；".join(parts)
+
+    @staticmethod
+    def _capability_catalog_text(catalog: list[dict[str, Any]]) -> str:
+        if not catalog:
+            return "无"
+        parts = []
+        for record in catalog:
+            details = [f"动作={', '.join(record['actions']) or '无'}"]
+            if record.get("target_kinds"):
+                details.append("目标=" + "/".join(record["target_kinds"]))
+            if record.get("observe_metrics"):
+                details.append("指标=" + ", ".join(record["observe_metrics"]))
+            parts.append(
+                f"{record['display_name']}({record['platform']}): "
+                + "；".join(details)
             )
         return "；".join(parts)
 
@@ -690,9 +870,12 @@ class PlatformRegistry:
                 _ACTION_LABELS.get(action, action)
                 for action in record["actions"]
             ) or "无可用动作"
-            lines.append(
-                f"- {record['display_name']}（{aliases}）：{action_text}"
-            )
+            line = f"- {record['display_name']}（{aliases}）：{action_text}"
+            if record.get("target_kinds"):
+                line += "；目标类型：" + "/".join(record["target_kinds"])
+            if record.get("observe_metrics"):
+                line += "；可观测指标：" + ", ".join(record["observe_metrics"])
+            lines.append(line)
         if any("find" in record["actions"] for record in catalog):
             lines.append(
                 "- find：向已声明 find 的平台提供 platform 与精确 query"
@@ -755,6 +938,9 @@ class PlatformRegistry:
                 "type": "string",
                 "description": (
                     "平台名或别名。当前平台及动作：" + catalog_text + "。"
+                    "各平台声明的目标类型与可观测指标："
+                    + self._capability_catalog_text(catalog)
+                    + "。"
                     "find 必填；observe 在 target 无法推断平台时提供；"
                     "capabilities 可省略或用于筛选平台。"
                 ),

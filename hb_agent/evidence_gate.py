@@ -14,6 +14,7 @@ import re
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
+from .observations import METRIC_TERMS, make_observation, metric_family
 from .timeutil import normalize_date
 from .webtools import query_terms, real_url
 
@@ -151,6 +152,35 @@ _DATE_MASK_PATTERNS = (
 _CLAUSE_BREAKS = "。！？!?；;\n，,"
 
 
+def _build_metric_aliases() -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    aliases: dict[str, tuple[str, ...]] = {}
+    lookup: dict[str, str] = {}
+    for family, terms in METRIC_TERMS.items():
+        cleaned = tuple(
+            sorted(
+                {
+                    str(term).strip().lower()
+                    for term in terms
+                    if str(term).strip()
+                }
+            )
+        )
+        aliases[family] = cleaned
+        for term in cleaned:
+            lookup[term] = family
+    return aliases, lookup
+
+
+_METRIC_ALIASES, _METRIC_TERM_FAMILIES = _build_metric_aliases()
+_QUERY_METRIC_RE = re.compile(
+    "|".join(
+        re.escape(term)
+        for term in sorted(_METRIC_TERM_FAMILIES, key=lambda item: (-len(item), item))
+    ),
+    re.IGNORECASE,
+)
+
+
 def _build_unit_tokens() -> list[str]:
     tokens = set(_CURRENCY_UNITS) | set(_COUNT_UNITS) | set(_PERCENT_UNITS)
     for prefix, _factor in _SCALE_PREFIXES:
@@ -285,6 +315,54 @@ def _mask_dates(text: str) -> str:
     return "".join(chars)
 
 
+def _query_metric_fields(question: str) -> list[dict[str, Any]]:
+    """Identify asked-for metric families from the query wording."""
+    text = _mask_dates(str(question or ""))
+    fields: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for match in _QUERY_METRIC_RE.finditer(text):
+        label = match.group(0).strip()
+        term = label.lower()
+        family = _METRIC_TERM_FAMILIES.get(term)
+        if not family:
+            continue
+        if family not in fields:
+            fields[family] = {
+                "key": family,
+                "label": label,
+                "terms": [],
+                "aliases": list(_METRIC_ALIASES.get(family, ())),
+            }
+            order.append(family)
+        if term not in fields[family]["terms"]:
+            fields[family]["terms"].append(term)
+    return [fields[family] for family in order]
+
+
+def _metric_keys_for_text(
+    profile: dict[str, Any], text: str
+) -> list[str]:
+    """Return the question metric families present in a claim context."""
+    fields = [
+        field
+        for field in (profile.get("metric_fields") or [])
+        if isinstance(field, dict)
+    ]
+    if not fields:
+        return []
+    lowered = str(text or "").lower()
+    keys: list[str] = []
+    for field in fields:
+        key = str(field.get("key") or "").strip().lower()
+        if not key:
+            continue
+        aliases = field.get("aliases") or field.get("terms") or []
+        if any(str(alias).lower() in lowered for alias in aliases):
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
 def _clause_around(text: str, start: int, end: int) -> str:
     left = 0
     for char in _CLAUSE_BREAKS:
@@ -302,18 +380,23 @@ def _clause_around(text: str, start: int, end: int) -> str:
 def _extract_numeric_claims(
     profile: dict[str, Any], text: str
 ) -> list[dict[str, Any]]:
-    """Bind numbers to local question terms and an explicit unit string."""
+    """Bind numbers to the asked-for metric and an explicit unit string."""
     raw = str(text or "")
     terms = [
         str(term).lower()
         for term in profile.get("terms", [])
         if str(term)
     ]
-    if not raw or not terms:
+    metric_fields = [
+        field
+        for field in (profile.get("metric_fields") or [])
+        if isinstance(field, dict)
+    ]
+    if not raw or (not terms and not metric_fields):
         return []
     masked = _mask_dates(raw)
     claims: list[dict[str, Any]] = []
-    seen: set[tuple[float, str]] = set()
+    seen: set[tuple[float, str, tuple[str, ...]]] = set()
     for match in _NUMERIC_CLAIM_RE.finditer(masked):
         number_text = match.group("num")
         unit = _unit_descriptor(match.group("unit"))
@@ -326,9 +409,12 @@ def _extract_numeric_claims(
         clause = _clause_around(raw, match.start(), match.end())
         lowered_clause = clause.lower()
         matched_terms = [term for term in terms if term in lowered_clause]
-        if not matched_terms:
+        metric_keys = _metric_keys_for_text(profile, clause)
+        if metric_fields and not metric_keys:
             continue
-        dedupe = (round(value, 6), unit["raw"])
+        if not metric_fields and not matched_terms:
+            continue
+        dedupe = (round(value, 6), unit["raw"], tuple(metric_keys))
         if dedupe in seen:
             continue
         seen.add(dedupe)
@@ -343,6 +429,7 @@ def _extract_numeric_claims(
                 "normalized_value": value * float(unit["scale"]),
                 "context": clause[:240],
                 "matched_terms": matched_terms[:12],
+                "metric_keys": metric_keys,
             }
         )
         if len(claims) >= 20:
@@ -417,6 +504,8 @@ def build_profile(
             continue
         seen_units.add(key)
         expected_units.append(unit)
+    requires_numeric = bool(_NUMERIC_FIELD_RE.search(question_text))
+    metric_fields = _query_metric_fields(question_text) if requires_numeric else []
     return {
         "question": question_text,
         "core": core_text,
@@ -424,10 +513,11 @@ def build_profile(
         "as_of": normalize_date(as_of) if as_of else "",
         "platforms": platform_set,
         "explicit_sites": _explicit_sites(question_text),
-        "requires_numeric": bool(_NUMERIC_FIELD_RE.search(question_text)),
+        "requires_numeric": requires_numeric,
         "requires_date": bool(_DATE_FIELD_RE.search(question_text)),
         "requires_authoritative": bool(_AUTHORITATIVE_RE.search(question_text)),
         "expected_units": expected_units,
+        "metric_fields": metric_fields,
     }
 
 
@@ -575,6 +665,123 @@ def _pretty_value(value: float) -> int | float:
     return rounded
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(str(value).replace(",", "").replace("，", ""))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _structured_claim(
+    profile: dict[str, Any],
+    item: dict[str, Any],
+    observation: Any,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate one structured observation against the question profile."""
+    if not isinstance(observation, dict):
+        return None, "结构化观测格式无效"
+    subject_id = str(observation.get("subject_id") or "").strip()
+    subject_name = str(observation.get("subject_name") or "").strip()
+    if not subject_id:
+        return None, "结构化观测缺少主体 ID"
+    if not subject_name:
+        return None, "结构化观测缺少主体名称"
+    terms = [
+        str(term).lower()
+        for term in (profile.get("terms") or [])
+        if str(term)
+    ]
+    subject_text = f"{subject_name} {subject_id}".lower()
+    if terms and not any(term in subject_text for term in terms):
+        return None, "结构化观测主体与题目不匹配"
+
+    metric_key = str(observation.get("metric_key") or "").strip()
+    metric_label = str(observation.get("metric_label") or "").strip()
+    if not metric_key:
+        return None, "结构化观测缺少指标"
+    family = str(
+        observation.get("metric_family")
+        or metric_family(metric_key, metric_label)
+    ).strip().lower()
+    fields = [
+        field
+        for field in (profile.get("metric_fields") or [])
+        if isinstance(field, dict)
+    ]
+    wanted = {
+        str(field.get("key") or "").strip().lower()
+        for field in fields
+    }
+    if wanted and family not in wanted:
+        return None, "结构化观测未匹配题目指标"
+
+    number = _finite_number(observation.get("value"))
+    if number is None:
+        return None, "结构化观测缺少有效数值"
+    unit = _unit_descriptor(observation.get("unit"))
+    if unit is None:
+        return None, "结构化观测缺少可验证单位"
+    expected_units = profile.get("expected_units") or []
+    if expected_units and not any(
+        _units_compatible(expected, unit)
+        for expected in expected_units
+        if isinstance(expected, dict)
+    ):
+        return None, "结构化观测单位与题目所问单位不一致"
+
+    observed_at = normalize_date(str(observation.get("observed_at") or ""))
+    if not observed_at:
+        return None, "结构化观测缺少观测日期"
+    as_of = str(profile.get("as_of") or "")
+    if as_of and observed_at > as_of:
+        return None, "结构化观测日期晚于截止日"
+    source_url = real_url(
+        str(observation.get("source_url") or item.get("url") or "")
+    )
+    if not source_url:
+        return None, "结构化观测缺少来源 URL"
+    source_type = str(observation.get("source_type") or "").strip().lower()
+    if not source_type or source_type == "unknown":
+        return None, "结构化观测缺少来源类型"
+
+    label = metric_label or metric_key
+    quote = str(observation.get("quote") or "").strip()
+    context = f"{label}: {number} {unit['raw']}"
+    if quote:
+        context = f"{context}；{quote}"
+    return (
+        {
+            "value": number,
+            "value_text": str(observation.get("value")),
+            "unit": unit["raw"],
+            "unit_dimension": unit["dimension"],
+            "unit_canonical": unit["canonical"],
+            "unit_scale": unit["scale"],
+            "normalized_value": number * float(unit["scale"]),
+            "context": context[:240],
+            "matched_terms": [
+                term
+                for term in terms
+                if term in subject_text
+            ][:12],
+            "metric_keys": [family],
+            "metric_label": label,
+            "structured": True,
+            "subject_id": subject_id,
+            "subject_name": subject_name,
+            "observed_at": observed_at,
+            "source_url": source_url,
+            "source_type": source_type,
+        },
+        "",
+    )
+
+
 def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
     """Return the acceptance verdict and human-readable reasons for one item."""
     reasons: list[str] = []
@@ -595,22 +802,53 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
         reasons.append("正文未命中检索主体")
     numeric_claims: list[dict[str, Any]] = []
     observed_date = _observed_date(item)
+    source_url = _source_url(item)
     if profile.get("requires_numeric"):
         raw_claims = checks.get("numeric_claims")
         claims = raw_claims if isinstance(raw_claims, list) else []
+        metric_fields = [
+            field
+            for field in (profile.get("metric_fields") or [])
+            if isinstance(field, dict)
+        ]
+        allowed_metrics = {
+            str(field.get("key") or "").strip().lower()
+            for field in metric_fields
+        }
         expected_units = profile.get("expected_units") or []
+        unit_mismatch = False
+        metric_mismatch = False
         for claim in claims:
             if not isinstance(claim, dict):
                 continue
             unit = _claim_unit(claim)
             if unit is None:
+                unit_mismatch = True
                 continue
             if expected_units and not any(
                 _units_compatible(expected, unit)
                 for expected in expected_units
                 if isinstance(expected, dict)
             ):
+                unit_mismatch = True
                 continue
+            metric_keys = [
+                str(key).strip().lower()
+                for key in (claim.get("metric_keys") or [])
+                if str(key).strip()
+            ]
+            if metric_fields:
+                if metric_keys:
+                    metric_keys = [
+                        key for key in metric_keys if key in allowed_metrics
+                    ]
+                else:
+                    metric_keys = _metric_keys_for_text(
+                        profile, str(claim.get("context") or "")
+                    )
+                if not metric_keys:
+                    metric_mismatch = True
+                    continue
             normalized = dict(claim)
             normalized.update(
                 {
@@ -618,6 +856,7 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
                     "unit_dimension": unit["dimension"],
                     "unit_canonical": unit["canonical"],
                     "unit_scale": unit["scale"],
+                    "metric_keys": metric_keys,
                 }
             )
             try:
@@ -627,22 +866,74 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
             except (TypeError, ValueError):
                 normalized["normalized_value"] = 0.0
             numeric_claims.append(normalized)
+
+        raw_observations = item.get("observations")
+        observations = (
+            raw_observations if isinstance(raw_observations, list) else []
+        )
+        observation_claims: list[dict[str, Any]] = []
+        observation_reasons: list[str] = []
+        relevant_observations = 0
+        for observation in observations:
+            if not isinstance(observation, dict):
+                observation_reasons.append("结构化观测格式无效")
+                continue
+            if allowed_metrics:
+                family = str(
+                    observation.get("metric_family")
+                    or metric_family(
+                        observation.get("metric_key"),
+                        observation.get("metric_label"),
+                    )
+                ).strip().lower()
+                if family not in allowed_metrics:
+                    continue
+            relevant_observations += 1
+            structured, reason = _structured_claim(
+                profile, item, observation
+            )
+            if reason:
+                observation_reasons.append(reason)
+                continue
+            if structured is not None:
+                observation_claims.append(structured)
+        numeric_claims.extend(observation_claims)
         if not numeric_claims:
             if claims:
-                reasons.append("正文数字与题目所问单位不一致")
-            else:
+                if metric_mismatch:
+                    reasons.append("正文数字未绑定题目所问指标")
+                if unit_mismatch or not metric_mismatch:
+                    reasons.append("正文数字与题目所问单位不一致")
+            elif relevant_observations == 0:
                 reasons.append("正文未包含所求数值")
+        for reason in observation_reasons:
+            if reason not in reasons:
+                reasons.append(reason)
+        if not observed_date and observation_claims:
+            observed_date = str(
+                observation_claims[0].get("observed_at") or ""
+            )
+        if not source_url and observation_claims:
+            source_url = str(
+                observation_claims[0].get("source_url") or ""
+            )
         if not observed_date:
             reasons.append("缺少可核验的观测日期")
-        if not _source_url(item):
+        if not source_url:
             reasons.append("缺少可核验的来源 URL")
     if profile.get("requires_date") and not checks.get("has_date"):
         reasons.append("正文未包含所求日期")
     domain = _item_domain(item)
+    if not domain and source_url:
+        domain = _host_from_url(source_url)
     source_ok, source_reason = _source_verdict(profile, item, domain)
     if not source_ok:
         reasons.append(source_reason)
-    cutoff_ok, cutoff_reason = _cutoff_verdict(profile, item)
+    cutoff_item = item
+    if observed_date:
+        cutoff_item = dict(item)
+        cutoff_item["observed_at"] = observed_date
+    cutoff_ok, cutoff_reason = _cutoff_verdict(profile, cutoff_item)
     if not cutoff_ok:
         reasons.append(cutoff_reason)
     return {
@@ -650,7 +941,7 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
         "reasons": reasons,
         "domain": domain,
         "observed_at": observed_date,
-        "source_url": _source_url(item),
+        "source_url": source_url,
         "numeric_claims": numeric_claims,
     }
 
@@ -664,19 +955,31 @@ def assess_evidence(
         verdict = assess_item(profile, item)
         item_id = str(item.get("id") or f"E{index}")
         items[item_id] = verdict
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     for item_id, verdict in items.items():
         if not verdict.get("accepted"):
             continue
         for claim in verdict.get("numeric_claims") or []:
             if not isinstance(claim, dict):
                 continue
+            metric_keys = [
+                str(key).strip().lower()
+                for key in (claim.get("metric_keys") or [])
+                if str(key).strip()
+            ]
+            metric = metric_keys[0] if metric_keys else "numeric"
             dimension = str(claim.get("unit_dimension") or "")
             canonical = str(claim.get("unit_canonical") or "")
-            key = (dimension, canonical)
+            if dimension not in {"currency", "percent"}:
+                canonical = ""
+            key = (metric, dimension, canonical)
             group = groups.setdefault(
                 key,
                 {
+                    "metric": metric,
+                    "metric_label": str(
+                        claim.get("metric_label") or metric
+                    ),
                     "unit": str(claim.get("unit") or canonical or dimension),
                     "items": {},
                 },
@@ -691,7 +994,7 @@ def assess_evidence(
 
     conflicts: list[dict[str, Any]] = []
     conflicting_ids: set[str] = set()
-    for (_dimension, _canonical), group in groups.items():
+    for (_metric, _dimension, _canonical), group in groups.items():
         values_by_item: dict[str, list[float]] = group["items"]
         item_ids = list(values_by_item)
         if len(item_ids) < 2:
@@ -730,7 +1033,14 @@ def assess_evidence(
                     "source_url": verdict.get("source_url", ""),
                 }
             )
-        conflicts.append({"unit": group["unit"], "sources": sources})
+        conflicts.append(
+            {
+                "metric": group["metric"],
+                "metric_label": group["metric_label"],
+                "unit": group["unit"],
+                "sources": sources,
+            }
+        )
         conflicting_ids.update(item_ids)
     for item_id in conflicting_ids:
         verdict = items[item_id]

@@ -521,6 +521,541 @@ def find_zhihu_candidates(
     return []
 
 
+def _strip_name_suffix(title: str, suffixes: tuple[str, ...]) -> str:
+    text = _clean_text(title)
+    for suffix in suffixes:
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].strip()
+            break
+    return text
+
+
+def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def _public_search_candidates(
+    client: WebClient,
+    query_text: str,
+    limit_value: int,
+    site_query: str,
+    label: str,
+    builder: Any,
+) -> list[dict[str, Any]]:
+    """Use the regular public-search providers for a site-restricted fallback."""
+    try:
+        detail = client.search_detailed(
+            f"{site_query} {query_text}",
+            max_results=min(10, max(5, limit_value * 2)),
+        )
+    except Exception as exc:  # noqa: BLE001 - providers raise several error types
+        raise WebError(
+            f"{label} find 检索失败: {type(exc).__name__}: {exc}"
+        ) from None
+    rows = detail.get("results") if isinstance(detail, dict) else None
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        candidate = builder(row)
+        if not isinstance(candidate, dict):
+            continue
+        url = real_url(candidate.get("url"))
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        candidate["url"] = url
+        candidates.append(candidate)
+        if len(candidates) >= limit_value:
+            break
+    return candidates
+
+
+def find_weibo_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Find public Weibo user profiles through the mobile search API or search."""
+    query_text = _clean_text(query)
+    if not query_text:
+        raise WebError("微博 find 需要非空 query")
+    try:
+        limit_value = max(1, min(int(limit), 10))
+    except (TypeError, ValueError):
+        limit_value = 5
+    errors: list[str] = []
+    native_succeeded = False
+    try:
+        data = _request_json(
+            client,
+            "GET",
+            client.weibo_api_url,
+            name="微博用户搜索",
+            params={
+                "containerid": f"100103type=3&q={query_text}",
+                "page_type": "searchall",
+            },
+            headers=_MOBILE_HEADERS,
+            timeout=client.search_timeout,
+        )
+        native_succeeded = True
+        rows = parse_weibo_user_payload(data, limit_value)
+        if rows:
+            return [
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "url": row["url"],
+                    "kind": "user",
+                    **(
+                        {"description": row["description"]}
+                        if row.get("description")
+                        else {}
+                    ),
+                    **(
+                        {"verified": row["verified"]}
+                        if isinstance(row.get("verified"), bool)
+                        else {}
+                    ),
+                }
+                for row in rows
+            ]
+    except WebError as exc:
+        errors.append(str(exc))
+
+    def build(row: dict[str, Any]) -> dict[str, Any] | None:
+        raw_url = real_url(row.get("url"))
+        if not raw_url:
+            return None
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if not _host_matches(host, ("weibo.com", "weibo.cn")):
+            return None
+        match = re.search(r"/u/(\d+)", parsed.path)
+        if not match:
+            return None
+        title = _strip_name_suffix(
+            row.get("title") or "",
+            ("的微博_微博", "_微博", " - 微博", "—微博", " | 微博"),
+        )
+        return {
+            "id": match.group(1),
+            "name": title or match.group(1),
+            "url": f"https://weibo.com/u/{match.group(1)}",
+            "description": _clean_text(row.get("snippet") or "")[:400],
+            "kind": "user",
+        }
+
+    search_succeeded = False
+    try:
+        candidates = _public_search_candidates(
+            client,
+            query_text,
+            limit_value,
+            "site:weibo.com/u",
+            "微博",
+            build,
+        )
+        search_succeeded = True
+        if candidates:
+            return candidates
+    except WebError as exc:
+        errors.append(str(exc))
+    if native_succeeded or search_succeeded:
+        return []
+    if errors:
+        raise WebError("微博 find 未取得候选: " + "；".join(errors[:2]))
+    return []
+
+
+def parse_weibo_user_payload(
+    data: Any, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Extract public user objects from a Weibo mobile search payload."""
+    if not isinstance(data, dict) or data.get("ok") != 1:
+        return []
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    stack: list[Any] = [data.get("data")]
+    while stack and len(results) < limit:
+        current = stack.pop()
+        if isinstance(current, dict):
+            name = _clean_text(current.get("screen_name") or "")
+            uid = str(
+                current.get("id")
+                or current.get("idstr")
+                or current.get("uid")
+                or ""
+            )
+            if name and uid and uid not in seen:
+                seen.add(uid)
+                row: dict[str, Any] = {
+                    "id": uid,
+                    "name": name,
+                    "url": f"https://m.weibo.cn/u/{uid}",
+                }
+                description = _clean_text(
+                    current.get("description")
+                    or current.get("desc")
+                    or current.get("desc1")
+                    or ""
+                )
+                if description:
+                    row["description"] = description[:400]
+                verified = current.get("verified")
+                if isinstance(verified, bool):
+                    row["verified"] = verified
+                results.append(row)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return results[:limit]
+
+
+def find_bilibili_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Find public Bilibili videos with native search and a site-search fallback."""
+    query_text = _clean_text(query)
+    if not query_text:
+        raise WebError("Bilibili find 需要非空 query")
+    try:
+        limit_value = max(1, min(int(limit), 10))
+    except (TypeError, ValueError):
+        limit_value = 5
+    errors: list[str] = []
+    native_succeeded = False
+    try:
+        rows = search_bilibili(client, query_text, limit_value)
+        native_succeeded = True
+        candidates: list[dict[str, Any]] = []
+        for row in rows:
+            url = real_url(row.get("url"))
+            match = _BVID_RE.search(url or "")
+            if not match:
+                continue
+            candidates.append(
+                {
+                    "id": match.group(0),
+                    "name": _clean_text(row.get("title") or "") or match.group(0),
+                    "url": f"https://www.bilibili.com/video/{match.group(0)}",
+                    "description": _clean_text(row.get("snippet") or "")[:400],
+                    "kind": "video",
+                }
+            )
+        if candidates:
+            return candidates[:limit_value]
+    except WebError as exc:
+        errors.append(str(exc))
+
+    def build(row: dict[str, Any]) -> dict[str, Any] | None:
+        raw_url = real_url(row.get("url"))
+        if not raw_url:
+            return None
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if not _host_matches(host, ("bilibili.com",)):
+            return None
+        match = _BVID_RE.search(raw_url)
+        if not match:
+            return None
+        title = _strip_name_suffix(
+            row.get("title") or "",
+            (" - 哔哩哔哩", "_哔哩哔哩", " - bilibili", "_bilibili"),
+        )
+        return {
+            "id": match.group(0),
+            "name": title or match.group(0),
+            "url": f"https://www.bilibili.com/video/{match.group(0)}",
+            "description": _clean_text(row.get("snippet") or "")[:400],
+            "kind": "video",
+        }
+
+    search_succeeded = False
+    try:
+        candidates = _public_search_candidates(
+            client,
+            query_text,
+            limit_value,
+            "site:bilibili.com/video",
+            "Bilibili",
+            build,
+        )
+        search_succeeded = True
+        if candidates:
+            return candidates
+    except WebError as exc:
+        errors.append(str(exc))
+    if native_succeeded or search_succeeded:
+        return []
+    if errors:
+        raise WebError("Bilibili find 未取得候选: " + "；".join(errors[:2]))
+    return []
+
+
+def find_weixin_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Find public WeChat articles via Sogou or general public search."""
+    query_text = _clean_text(query)
+    if not query_text:
+        raise WebError("微信 find 需要非空 query")
+    try:
+        limit_value = max(1, min(int(limit), 10))
+    except (TypeError, ValueError):
+        limit_value = 5
+    errors: list[str] = []
+    try:
+        rows = search_weixin(client, query_text, limit_value)
+        candidates: list[dict[str, Any]] = []
+        for row in rows:
+            url = real_url(row.get("url"))
+            if not url:
+                continue
+            candidates.append(
+                {
+                    "id": "",
+                    "name": _clean_text(row.get("title") or "") or "微信文章",
+                    "url": url,
+                    "description": _clean_text(row.get("snippet") or "")[:400],
+                    "kind": "article",
+                }
+            )
+        if candidates:
+            return candidates[:limit_value]
+    except WebError as exc:
+        errors.append(str(exc))
+
+    def build(row: dict[str, Any]) -> dict[str, Any] | None:
+        raw_url = real_url(row.get("url"))
+        if not raw_url:
+            return None
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if not _host_matches(host, ("mp.weixin.qq.com", "weixin.qq.com")):
+            return None
+        if not parsed.path.startswith("/s"):
+            return None
+        title = _strip_name_suffix(
+            row.get("title") or "",
+            (" - 微信公众平台", " - 微信", "_微信"),
+        )
+        return {
+            "id": "",
+            "name": title or "微信文章",
+            "url": raw_url,
+            "description": _clean_text(row.get("snippet") or "")[:400],
+            "kind": "article",
+        }
+
+    search_succeeded = False
+    try:
+        candidates = _public_search_candidates(
+            client,
+            query_text,
+            limit_value,
+            "site:mp.weixin.qq.com",
+            "微信",
+            build,
+        )
+        search_succeeded = True
+        if candidates:
+            return candidates
+    except WebError as exc:
+        errors.append(str(exc))
+    if search_succeeded:
+        return []
+    if errors:
+        raise WebError("微信 find 未取得候选: " + "；".join(errors[:2]))
+    return []
+
+
+def _find_public_site_candidates(
+    client: WebClient,
+    query: str,
+    limit: int,
+    *,
+    platform: str,
+    site_query: str,
+    domains: tuple[str, ...],
+    builder: Any,
+) -> list[dict[str, Any]]:
+    query_text = _clean_text(query)
+    if not query_text:
+        raise WebError(f"{platform} find 需要非空 query")
+    try:
+        limit_value = max(1, min(int(limit), 10))
+    except (TypeError, ValueError):
+        limit_value = 5
+    try:
+        return _public_search_candidates(
+            client,
+            query_text,
+            limit_value,
+            site_query,
+            platform,
+            lambda row: _site_candidate(row, domains, builder),
+        )
+    except WebError as exc:
+        raise WebError(f"{platform} find 未取得候选: {exc}") from None
+
+
+def _site_candidate(
+    row: dict[str, Any],
+    domains: tuple[str, ...],
+    builder: Any,
+) -> dict[str, Any] | None:
+    raw_url = real_url(row.get("url"))
+    if not raw_url:
+        return None
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if not _host_matches(host, domains):
+        return None
+    return builder(row, parsed, raw_url)
+
+
+def find_douyin_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    def build(
+        row: dict[str, Any], parsed: Any, raw_url: str
+    ) -> dict[str, Any] | None:
+        kind = ""
+        ident = ""
+        for pattern, candidate_kind in (
+            (r"/video/(\d+)", "video"),
+            (r"/note/(\d+)", "note"),
+            (r"/user/([^/?#]+)", "user"),
+        ):
+            match = re.search(pattern, parsed.path)
+            if match:
+                ident = match.group(1)
+                kind = candidate_kind
+                break
+        if not kind:
+            return None
+        title = _strip_name_suffix(
+            row.get("title") or "",
+            (" - 抖音", "_抖音", " - 抖音短视频"),
+        )
+        return {
+            "id": ident,
+            "name": title or ident,
+            "url": raw_url,
+            "description": _clean_text(row.get("snippet") or "")[:400],
+            "kind": kind,
+        }
+
+    return _find_public_site_candidates(
+        client,
+        query,
+        limit,
+        platform="抖音",
+        site_query="site:douyin.com",
+        domains=("douyin.com",),
+        builder=build,
+    )
+
+
+def find_xiaohongshu_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    def build(
+        row: dict[str, Any], parsed: Any, raw_url: str
+    ) -> dict[str, Any] | None:
+        kind = ""
+        ident = ""
+        for pattern, candidate_kind in (
+            (r"/(?:explore|discovery/item)/([^/?#]+)", "note"),
+            (r"/user/profile/([^/?#]+)", "user"),
+        ):
+            match = re.search(pattern, parsed.path)
+            if match:
+                ident = match.group(1)
+                kind = candidate_kind
+                break
+        if not kind:
+            return None
+        title = _strip_name_suffix(
+            row.get("title") or "",
+            (" - 小红书", "_小红书", " - 小红书网页版"),
+        )
+        return {
+            "id": ident,
+            "name": title or ident,
+            "url": raw_url,
+            "description": _clean_text(row.get("snippet") or "")[:400],
+            "kind": kind,
+        }
+
+    return _find_public_site_candidates(
+        client,
+        query,
+        limit,
+        platform="小红书",
+        site_query="site:xiaohongshu.com",
+        domains=("xiaohongshu.com",),
+        builder=build,
+    )
+
+
+def find_toutiao_candidates(
+    client: WebClient, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    def build(
+        row: dict[str, Any], parsed: Any, raw_url: str
+    ) -> dict[str, Any] | None:
+        parts = [part for part in parsed.path.split("/") if part]
+        if not parts:
+            return None
+        kind = "video" if "video" in parts else "article"
+        ident = parts[-1]
+        title = _strip_name_suffix(
+            row.get("title") or "",
+            (" - 今日头条", "_今日头条", " - 头条"),
+        )
+        return {
+            "id": ident,
+            "name": title or ident,
+            "url": raw_url,
+            "description": _clean_text(row.get("snippet") or "")[:400],
+            "kind": kind,
+        }
+
+    return _find_public_site_candidates(
+        client,
+        query,
+        limit,
+        platform="头条",
+        site_query="site:toutiao.com",
+        domains=("toutiao.com",),
+        builder=build,
+    )
+
+
+def find_platform_candidates(
+    client: WebClient, platform: str, query: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    key = PLATFORM_ALIASES.get(
+        str(platform or "").lower(),
+        PLATFORM_ALIASES.get(str(platform or ""), str(platform or "")),
+    )
+    finders = {
+        "zhihu": find_zhihu_candidates,
+        "weibo": find_weibo_candidates,
+        "bilibili": find_bilibili_candidates,
+        "weixin": find_weixin_candidates,
+        "douyin": find_douyin_candidates,
+        "xiaohongshu": find_xiaohongshu_candidates,
+        "toutiao": find_toutiao_candidates,
+    }
+    finder = finders.get(key)
+    if finder is None:
+        raise WebError(f"平台 {platform} 暂无 find 适配器")
+    return finder(client, query, limit)
+
+
 def _weibo_mblog_row(mblog: dict[str, Any]) -> dict[str, str]:
     text = _clean_text(mblog.get("text") or mblog.get("longText") or "")
     user = mblog.get("user") if isinstance(mblog.get("user"), dict) else {}

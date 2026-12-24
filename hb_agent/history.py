@@ -57,6 +57,29 @@ class Coverage:
     complete: bool = False
     provided: bool = False
 
+    def covers(self, start: str, end: str) -> bool:
+        return (
+            self.complete
+            and bool(self.start)
+            and bool(self.end)
+            and self.start <= start
+            and self.end >= end
+        )
+
+    def validate(self) -> None:
+        if self.complete and (not self.start or not self.end):
+            raise HistoryError("complete=true 的 coverage 必须提供 start 和 end")
+        if self.start and self.end and self.start > self.end:
+            raise HistoryError("coverage.start 不能晚于 coverage.end")
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"complete": self.complete}
+        if self.start:
+            payload["start"] = self.start
+        if self.end:
+            payload["end"] = self.end
+        return payload
+
 
 @dataclass
 class Candidate:
@@ -228,13 +251,7 @@ def _parse_coverage(raw: Any, label: str) -> Coverage:
 
 
 def _covers(coverage: Coverage, start: str, end: str) -> bool:
-    return (
-        coverage.complete
-        and bool(coverage.start)
-        and bool(coverage.end)
-        and coverage.start <= start
-        and coverage.end >= end
-    )
+    return coverage.covers(start, end)
 
 
 def _resolve_unit(top_unit: str, readings: list[Reading]) -> str:

@@ -2693,6 +2693,17 @@ class WebClient:
             payload["title"] = title
         if published:
             payload["published_at"] = published
+        for key in ("metric_labels", "metric_units", "observed_at", "source_url"):
+            value = page.get(key)
+            if value:
+                payload[key] = value
+        if isinstance(page.get("metrics"), dict):
+            payload["metrics"] = page["metrics"]
+            from .observations import observations_from_page
+
+            observations = observations_from_page(page)
+            if observations:
+                payload["observations"] = observations
         if page.get("archive_snapshot"):
             payload["archive_snapshot"] = str(
                 page["archive_snapshot"]
@@ -2895,6 +2906,12 @@ class WebClient:
         for key in (
             "title",
             "published_at",
+            "metrics",
+            "metric_labels",
+            "metric_units",
+            "observed_at",
+            "source_url",
+            "observations",
             "final_url",
             "provider",
             "content_type",

@@ -1,0 +1,43 @@
+{
+  "query": {
+    "mode": "point_in_time",
+    "target": "某账号粉丝数",
+    "metric": "follower_count",
+    "unit": "个",
+    "as_of": "2026-12-09"
+  },
+  "evidence": {
+    "readings": [
+      {
+        "value": 100,
+        "date": "2026-12-20",
+        "source": "fixture-snapshot",
+        "url": "https://example.test/snapshot/2026-12-20",
+        "unit": "个"
+      }
+    ],
+    "changes": [
+      {
+        "date": "2026-12-10",
+        "delta": 5,
+        "source": "fixture-change",
+        "url": "https://example.test/changes/2026-12-10",
+        "note": "净增 5"
+      },
+      {
+        "date": "2026-12-20",
+        "delta": 8,
+        "source": "fixture-change",
+        "url": "https://example.test/changes/2026-12-20",
+        "note": "净增 8"
+      }
+    ],
+    "changes_coverage": {
+      "start": "2026-12-10",
+      "end": "2026-12-20",
+      "complete": true
+    },
+    "warnings": [],
+    "missing": []
+  }
+}

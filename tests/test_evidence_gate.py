@@ -9,6 +9,7 @@ from hb_agent.evidence_gate import (
     content_checks,
     is_official_host,
 )
+from hb_agent.observations import make_observation
 
 
 class EvidenceGateTests(unittest.TestCase):
@@ -349,6 +350,209 @@ class EvidenceGateTests(unittest.TestCase):
         result = assess_evidence(profile, consistent)
         self.assertFalse(result["conflict"])
         self.assertEqual(result["accepted_ids"], ["E1", "E2"])
+
+    def test_structured_observation_binds_subject_metric_unit_date_and_source(
+        self,
+    ) -> None:
+        question = "赵泠在知乎共计回答多少个问题？"
+        profile = build_profile(question, question, "2026-12-20")
+        observation = make_observation(
+            subject_id="zhihu:lengz",
+            subject_name="赵泠",
+            metric_key="answer_count",
+            metric_label="回答数",
+            value=123,
+            unit="个",
+            observed_at="2026-12-19",
+            source_url="https://www.zhihu.com/people/lengz",
+            source_type="zhihu-api",
+            platform="zhihu",
+        )
+        item = {
+            "id": "E1",
+            "title": "赵泠在知乎的个人主页",
+            "url": "https://www.zhihu.com/people/lengz",
+            "domain": "www.zhihu.com",
+            "trust": "platform",
+            "platform": "zhihu",
+            "fetched": True,
+            "excerpt": "赵泠在知乎的个人主页",
+            "observations": [observation],
+        }
+        verdict = assess_item(profile, item)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["observed_at"], "2026-12-19")
+        self.assertEqual(
+            verdict["source_url"], "https://www.zhihu.com/people/lengz"
+        )
+        claim = verdict["numeric_claims"][0]
+        self.assertTrue(claim["structured"])
+        self.assertEqual(claim["value"], 123.0)
+        self.assertEqual(claim["metric_keys"], ["answer_count"])
+        self.assertEqual(claim["subject_id"], "zhihu:lengz")
+        self.assertEqual(claim["source_type"], "platform_api")
+
+        cases = [
+            (
+                "missing subject id",
+                {**item, "observations": [{**observation, "subject_id": ""}]},
+                "结构化观测缺少主体 ID",
+            ),
+            (
+                "subject mismatch",
+                {
+                    **item,
+                    "observations": [{**observation, "subject_name": "李四"}],
+                },
+                "结构化观测主体与题目不匹配",
+            ),
+            (
+                "missing unit",
+                {**item, "observations": [{**observation, "unit": ""}]},
+                "结构化观测缺少可验证单位",
+            ),
+            (
+                "wrong unit",
+                {**item, "observations": [{**observation, "unit": "美元"}]},
+                "结构化观测单位与题目所问单位不一致",
+            ),
+            (
+                "missing observed date",
+                {
+                    **item,
+                    "observations": [{**observation, "observed_at": ""}],
+                },
+                "结构化观测缺少观测日期",
+            ),
+            (
+                "future observed date",
+                {
+                    **item,
+                    "observations": [
+                        {**observation, "observed_at": "2026-12-21"}
+                    ],
+                },
+                "结构化观测日期晚于截止日",
+            ),
+            (
+                "missing source type",
+                {
+                    **item,
+                    "observations": [
+                        {**observation, "source_type": "unknown"}
+                    ],
+                },
+                "结构化观测缺少来源类型",
+            ),
+            (
+                "missing source url",
+                {
+                    **item,
+                    "url": "",
+                    "observations": [{**observation, "source_url": ""}],
+                },
+                "结构化观测缺少来源 URL",
+            ),
+            (
+                "invalid value",
+                {**item, "observations": [{**observation, "value": "abc"}]},
+                "结构化观测缺少有效数值",
+            ),
+        ]
+        for label, case, reason in cases:
+            with self.subTest(label=label):
+                verdict = assess_item(profile, case)
+                self.assertFalse(verdict["accepted"])
+                self.assertIn(reason, verdict["reasons"])
+
+        wrong_metric = {
+            **item,
+            "observations": [
+                make_observation(
+                    subject_id="zhihu:lengz",
+                    subject_name="赵泠",
+                    metric_key="follower_count",
+                    metric_label="粉丝数",
+                    value=123,
+                    unit="个",
+                    observed_at="2026-12-19",
+                    source_url="https://www.zhihu.com/people/lengz",
+                    source_type="zhihu-api",
+                    platform="zhihu",
+                )
+            ],
+        }
+        verdict = assess_item(profile, wrong_metric)
+        self.assertFalse(verdict["accepted"])
+        self.assertEqual(verdict["numeric_claims"], [])
+
+    def test_structured_conflicts_are_grouped_by_metric_family(self) -> None:
+        question = "赵泠在知乎共计回答多少个问题？"
+        profile = build_profile(question, question, "2026-12-20")
+        common = {
+            "subject_name": "赵泠",
+            "metric_key": "answer_count",
+            "metric_label": "回答数",
+            "unit": "个",
+            "observed_at": "2026-12-19",
+        }
+        first = {
+            "id": "E1",
+            "title": "赵泠在知乎的个人主页",
+            "url": "https://www.zhihu.com/people/lengz",
+            "domain": "www.zhihu.com",
+            "trust": "platform",
+            "platform": "zhihu",
+            "fetched": True,
+            "excerpt": "赵泠在知乎的个人主页",
+            "observations": [
+                make_observation(
+                    **common,
+                    subject_id="zhihu:lengz",
+                    value=123,
+                    source_url="https://www.zhihu.com/people/lengz",
+                    source_type="zhihu-api",
+                    platform="zhihu",
+                )
+            ],
+        }
+        second = {
+            "id": "E2",
+            "title": "赵泠知乎回答数报道",
+            "url": "https://www.163.com/news/lengz",
+            "domain": "163.com",
+            "trust": "news",
+            "platform": "",
+            "fetched": True,
+            "excerpt": "赵泠知乎回答数报道",
+            "observations": [
+                make_observation(
+                    **common,
+                    subject_id="news:lengz",
+                    value=130,
+                    source_url="https://www.163.com/news/lengz",
+                    source_type="web_page",
+                )
+            ],
+        }
+        result = assess_evidence(profile, [first, second])
+        self.assertTrue(result["conflict"])
+        self.assertEqual(result["accepted_ids"], [])
+        self.assertEqual(len(result["conflicts"]), 1)
+        conflict = result["conflicts"][0]
+        self.assertEqual(conflict["metric"], "answer_count")
+        self.assertEqual(conflict["unit"], "个")
+        self.assertEqual(
+            {source["id"] for source in conflict["sources"]}, {"E1", "E2"}
+        )
+        self.assertIn(
+            "不同来源的同一指标数值冲突",
+            result["items"]["E1"]["reasons"],
+        )
+        self.assertIn(
+            "不同来源的同一指标数值冲突",
+            result["items"]["E2"]["reasons"],
+        )
 
 
 if __name__ == "__main__":

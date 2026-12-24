@@ -118,11 +118,22 @@ class PlatformRegistryTests(unittest.TestCase):
         self.assertEqual(result["platform"], "zhihu")
         self.assertEqual(result["platforms"][0]["actions"], ["find", "observe"])
         weibo = registry.capabilities("微博")["platforms"][0]
-        self.assertEqual(weibo["actions"], ["observe"])
-        find = registry.find("weibo", "测试账号")
-        self.assertEqual(find["status"], "unsupported")
-        self.assertEqual(find["candidates"], [])
-        self.assertEqual(find["count"], 0)
+        self.assertEqual(weibo["actions"], ["find", "observe"])
+        expected = {
+            "知乎": ["find", "observe"],
+            "微博": ["find", "observe"],
+            "B站": ["find", "observe"],
+            "微信": ["find"],
+            "抖音": ["find"],
+            "小红书": ["find"],
+            "头条": ["find"],
+        }
+        capabilities = registry.capabilities()
+        actual = {
+            item["display_name"]: item["actions"]
+            for item in capabilities["platforms"]
+        }
+        self.assertEqual(actual, expected)
 
     def test_observe_routes_by_longest_host_and_filters_metrics(self) -> None:
         registry = PlatformRegistry(object())

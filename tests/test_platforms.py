@@ -6,10 +6,12 @@ from unittest.mock import patch
 from hb_agent.platforms import (
     _fetch_zhihu_member,
     fetch_platform_url,
+    find_platform_candidates,
     find_zhihu_candidates,
     format_bilibili_view,
     format_weibo_status,
     format_zhihu_member,
+    parse_weibo_user_payload,
     parse_zhihu_people_payload,
     parse_zhihu_payload,
 )
@@ -217,6 +219,141 @@ class ZhihuMemberTests(unittest.TestCase):
         ):
             rows = find_zhihu_candidates(client, "不存在的账号")
         self.assertEqual(rows, [])
+
+    def test_weibo_user_payload_skips_non_user_objects(self) -> None:
+        rows = parse_weibo_user_payload(
+            {
+                "ok": 1,
+                "data": {
+                    "cards": [
+                        {
+                            "card_group": [
+                                {
+                                    "user": {
+                                        "id": 42,
+                                        "screen_name": "测试用户",
+                                        "description": "公开简介",
+                                        "verified": True,
+                                    }
+                                },
+                                {"mblog": {"text": "不是用户", "id": "9"}},
+                            ]
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "42")
+        self.assertEqual(rows[0]["name"], "测试用户")
+        self.assertEqual(rows[0]["url"], "https://m.weibo.cn/u/42")
+        self.assertEqual(rows[0]["description"], "公开简介")
+        self.assertTrue(rows[0]["verified"])
+
+    def test_public_platform_finders_return_typed_candidates(self) -> None:
+        cases = {
+            "weibo": {
+                "url": "https://weibo.com/u/12345?from=search",
+                "title": "测试用户 - 微博",
+                "site_query": "site:weibo.com/u",
+                "query": "测试",
+                "expected_id": "12345",
+                "expected_name": "测试用户",
+                "expected_url": "https://weibo.com/u/12345",
+                "expected_kind": "user",
+                "native_patch": "hb_agent.platforms._request_json",
+            },
+            "bilibili": {
+                "url": "https://www.bilibili.com/video/BV1xx411c7mD/",
+                "title": "测试视频_哔哩哔哩",
+                "site_query": "site:bilibili.com/video",
+                "query": "测试",
+                "expected_id": "BV1xx411c7mD",
+                "expected_name": "测试视频",
+                "expected_url": "https://www.bilibili.com/video/BV1xx411c7mD",
+                "expected_kind": "video",
+                "native_patch": "hb_agent.platforms.search_bilibili",
+            },
+            "weixin": {
+                "url": "https://mp.weixin.qq.com/s/abc123",
+                "title": "测试文章 - 微信公众平台",
+                "site_query": "site:mp.weixin.qq.com",
+                "query": "测试",
+                "expected_id": "",
+                "expected_name": "测试文章",
+                "expected_url": "https://mp.weixin.qq.com/s/abc123",
+                "expected_kind": "article",
+                "native_patch": "hb_agent.platforms.search_weixin",
+            },
+            "douyin": {
+                "url": "https://www.douyin.com/video/712345",
+                "title": "测试视频 - 抖音",
+                "site_query": "site:douyin.com",
+                "query": "测试",
+                "expected_id": "712345",
+                "expected_name": "测试视频",
+                "expected_url": "https://www.douyin.com/video/712345",
+                "expected_kind": "video",
+            },
+            "xiaohongshu": {
+                "url": "https://www.xiaohongshu.com/explore/64abc",
+                "title": "测试笔记 - 小红书",
+                "site_query": "site:xiaohongshu.com",
+                "query": "测试",
+                "expected_id": "64abc",
+                "expected_name": "测试笔记",
+                "expected_url": "https://www.xiaohongshu.com/explore/64abc",
+                "expected_kind": "note",
+            },
+            "toutiao": {
+                "url": "https://www.toutiao.com/article/7123456789/",
+                "title": "测试文章 - 今日头条",
+                "site_query": "site:toutiao.com",
+                "query": "测试",
+                "expected_id": "7123456789",
+                "expected_name": "测试文章",
+                "expected_url": "https://www.toutiao.com/article/7123456789/",
+                "expected_kind": "article",
+            },
+        }
+        for platform, case in cases.items():
+            with self.subTest(platform=platform):
+                client = WebClient()
+                with (
+                    patch.object(
+                        client,
+                        "search_detailed",
+                        return_value={
+                            "results": [
+                                {"url": "https://example.com/not-platform"},
+                                {
+                                    "url": case["url"],
+                                    "title": case["title"],
+                                    "snippet": "简介",
+                                },
+                            ]
+                        },
+                    ) as search,
+                    patch(
+                        case.get(
+                            "native_patch",
+                            "hb_agent.platforms._request_json",
+                        ),
+                        side_effect=WebError("native unavailable"),
+                    ),
+                ):
+                    rows = find_platform_candidates(
+                        client, platform, case["query"]
+                    )
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["id"], case["expected_id"])
+                self.assertEqual(rows[0]["name"], case["expected_name"])
+                self.assertEqual(rows[0]["url"], case["expected_url"])
+                self.assertEqual(rows[0]["kind"], case["expected_kind"])
+                search.assert_called_once_with(
+                    f"{case['site_query']} {case['query']}",
+                    max_results=10,
+                )
 
 
 if __name__ == "__main__":

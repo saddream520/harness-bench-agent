@@ -642,6 +642,7 @@ class ResearchEngine:
                     "after_cutoff": None,
                     "archive_snapshot": "",
                     "observed_at": "",
+                    "observations": [],
                     "platform": "",
                     "domain": "",
                     "trust": "third-party",
@@ -768,6 +769,9 @@ class ResearchEngine:
                     candidate["published_at"] = str(detail["published_at"])
                 candidate["observed_at"] = str(
                     detail.get("observed_at") or today_iso()
+                )
+                candidate["observations"] = list(
+                    detail.get("observations") or []
                 )
                 if detail.get("title"):
                     fetched_title = _clean_text(detail["title"])
@@ -1073,6 +1077,8 @@ class ResearchEngine:
                 item["archive_snapshot"] = candidate["archive_snapshot"]
             if candidate.get("observed_at"):
                 item["observed_at"] = candidate["observed_at"]
+            if candidate.get("observations"):
+                item["observations"] = candidate["observations"]
             if candidate["fetched"]:
                 item["excerpt"] = candidate["excerpt"]
                 if candidate.get("content_checks"):
