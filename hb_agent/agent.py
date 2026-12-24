@@ -17,12 +17,12 @@ from .evidence import (
 from .llm import ContextOverflowError, LLMClient, ModelError
 from .prompt import build_system_prompt, initial_user_message
 from .tools import (
-    TOOL_SCHEMAS,
     ToolError,
     Toolbox,
     auto_output_candidates,
     snapshot_files,
 )
+from .tool_registry import tool_names
 from .trace import TraceWriter
 from .workspace_guard import WorkspaceGuard
 
@@ -146,12 +146,15 @@ class Agent:
         final_reserve: float | None = None,
         clock: Callable[[], float] | None = None,
         context_policy: ContextPolicy | None = None,
+        system_prompt: str | None = None,
+        tool_schemas: list[dict[str, Any]] | None = None,
     ) -> None:
         self.prompt = prompt
         self.llm = llm
         self.trace = trace
         self.toolbox = toolbox
         self.cwd = toolbox.cwd
+        self._tool_schemas_override = tool_schemas
         self.log = log or (lambda _message: None)
         self._clock = clock or time.monotonic
         self._started_at = self._clock()
@@ -191,13 +194,15 @@ class Agent:
             except ValueError:
                 max_steps = 40
         self.max_steps = max(1, min(int(max_steps), 200))
-        platform_guidance = ""
-        registry = getattr(toolbox, "platform_registry", None)
-        builder = getattr(registry, "prompt_guidance", None)
-        if callable(builder):
-            platform_guidance = builder()
+        if system_prompt is None:
+            platform_guidance = ""
+            registry = getattr(toolbox, "platform_registry", None)
+            builder = getattr(registry, "prompt_guidance", None)
+            if callable(builder):
+                platform_guidance = builder()
+            system_prompt = build_system_prompt(platform_guidance)
         self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(platform_guidance)},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": initial_content},
         ]
         self._guard = WorkspaceGuard(self.cwd)
@@ -215,10 +220,14 @@ class Agent:
         return self.deadline - self._clock()
 
     def _tool_schemas(self) -> list[dict[str, Any]]:
+        if self._tool_schemas_override is not None:
+            return self._tool_schemas_override
         getter = getattr(self.toolbox, "tool_schemas", None)
         if callable(getter):
             return getter()
-        return TOOL_SCHEMAS
+        raise RuntimeError(
+            "toolbox 未提供 tool_schemas()，且 Agent 未显式传入 tool_schemas"
+        )
 
     def _finish_only_schemas(self) -> list[dict[str, Any]]:
         return [
@@ -461,6 +470,7 @@ class Agent:
 
     def run(self) -> dict[str, Any]:
         self.trace.user(self.prompt)
+        allowed_tools = tool_names(self._tool_schemas())
         for step in range(1, self.max_steps + 1):
             if self._remaining_to_final() <= 0:
                 self.log(f"[step {step}] 进入收尾预留时间，停止取数")
@@ -603,18 +613,7 @@ class Agent:
                         _trace_arguments(args, parse_error),
                         result,
                     )
-                elif name not in {
-                    "list_dir",
-                    "read_file",
-                    "write_file",
-                    "run_python",
-                    "run_shell",
-                    "web_search",
-                    "web_fetch",
-                    "research",
-                    "history",
-                    "platform",
-                }:
+                elif name not in allowed_tools:
                     result = f"未知工具: {name}"
                     self.trace.tool(name, args, result)
                 else:

@@ -110,9 +110,6 @@ def build_system_prompt(platform_guidance: str = "") -> str:
     return _SYSTEM_PROMPT_TEMPLATE.replace("__PLATFORM_GUIDANCE__", indented)
 
 
-SYSTEM_PROMPT = build_system_prompt("")
-
-
 def initial_user_message(prompt: str) -> str:
     today = datetime.now().astimezone().strftime("%Y-%m-%d")
     return f"当前日期：{today}\n任务：\n{prompt}"

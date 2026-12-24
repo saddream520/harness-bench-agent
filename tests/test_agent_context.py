@@ -14,6 +14,7 @@ from hb_agent.context import (
 )
 from hb_agent.llm import ContextOverflowError
 from hb_agent.redact import Redactor
+from hb_agent.tool_registry import BASE_TOOL_SCHEMAS
 from hb_agent.trace import TraceWriter
 
 
@@ -35,6 +36,9 @@ class _Toolbox:
 
     def set_deadline(self, deadline: float | None) -> None:
         self.deadline = deadline
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return BASE_TOOL_SCHEMAS
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
         self.calls.append((name, arguments))

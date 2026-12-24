@@ -30,6 +30,7 @@ hb_agent/               Agent 核心包
   llm.py                OpenAI 兼容非流式客户端
   agent.py              工具调用主循环
   tools.py              工具实现与自动产物发现
+  tool_registry.py      基础工具 schema 与基于平台注册表的动态 schema 组装
   contract.py           结果校验、去重、截断、marker 清理
   trace.py              JSONL 轨迹写入与自校验
   workspace_guard.py    Runner/Agent 轨迹等受保护路径的统一隔离规则
@@ -50,6 +51,7 @@ hb_agent/               Agent 核心包
   timeutil.py           截止日期归一化、日期提取与相对时间处理
   attachments.py        prompt 图片识别、下载与多模态内容构造
   prompt.py             系统提示词
+  runtime.py            主入口的显式依赖装配与运行时 manifest
   main.py               入口与最终结果输出
 launcher.c              原生 Windows 启动器源码
 hb-agent.exe            编译后的启动器（评测入口）
@@ -57,23 +59,33 @@ hb-agent.cmd            备用 Python 启动脚本
 scripts/selftest.py     端到端自测
 scripts/quick_test.ps1  一键本地测试 + 真实模型测试
 scripts/run_bench.ps1   隔离工作目录与 trace 的 Harness Bench 运行脚本
+scripts/_python.ps1     统一的 Python 解释器解析
+scripts/check.ps1       本地编译检查 + 单元测试 + 原生入口自测
 docs/测试指南.md        新手完整测试流程
 mock_server.py          本地 mock 模型网关
 tests/                  单元与端到端测试
 接入 Agent.md           原始接入要求
 harness-bench.exe       Harness Bench 评测 CLI
+pyproject.toml          包元数据与可选依赖分组
+requirements.lock       已验证依赖版本锁
+requirements.txt        完整依赖安装入口（引用 lock）
 ```
 
 ## 环境要求
 
 - Windows 10/11 x64；
-- Python 3.14（当前环境为 `B:\python2\python.exe`，可通过 `HB_PYTHON` 覆盖）；
-- Python 包：`requests`、`openpyxl`、`python-docx`、`python-pptx`、`pypdf`、`Pillow`、`pandas`、`beautifulsoup4`、`lxml`。
+- Python ≥3.11（当前验证环境为 3.14；启动器按 `HB_PYTHON` → 项目 `.venv` → `PATH` 查找解释器）；
+- 核心依赖：`requests`、`beautifulsoup4`、`lxml`、`Pillow`；完整 Office/PDF 能力还需要 `openpyxl`、`python-docx`、`python-pptx`、`pypdf`、`pandas`、`xlsxwriter`；
+- 依赖版本由 `requirements.lock` 锁定，`pyproject.toml` 提供包元数据和 `office` 可选依赖组。
 
 安装依赖：
 
 ```powershell
-B:\python2\python.exe -m pip install -r requirements.txt
+# 推荐：安装与已验证环境一致的完整依赖
+python -m pip install -r requirements.txt
+
+# 或按包安装：核心依赖 + 可选 Office/PDF 能力
+python -m pip install -e ".[office]" -c requirements.lock
 ```
 
 可选环境变量：
@@ -91,7 +103,7 @@ B:\python2\python.exe -m pip install -r requirements.txt
 | `HB_RESEARCH_TIMEOUT` | `45` | 单次 `research` 的时间上限秒数，范围 8–90 |
 | `HB_TRACE_DIR` | 空（使用 `%TEMP%\hb_agent_traces`） | Agent trace 输出目录；不能位于任务工作目录内，否则自动回退到系统临时目录 |
 | `HB_PROTECTED_PATHS` | 空 | 额外禁止读取、写入、扫描和输出的工作目录路径；相对路径基于任务工作目录解析，多个路径用 `os.pathsep` 或换行分隔。`题目调用轨迹/` 和当前 trace 始终受保护 |
-| `HB_PYTHON` | `B:\python2\python.exe` | `hb-agent.exe` 启动器使用的 Python 解释器路径 |
+| `HB_PYTHON` | 空 | `hb-agent.exe` 启动器使用的 Python 解释器；未设置时先查启动器同目录 `.venv\Scripts\python.exe`，再查 `PATH` |
 | `HB_ANYSEARCH_URL` | `https://api.anysearch.com/v1/search` | AnySearch 搜索接口地址 |
 | `HB_ANYSEARCH_KEY` | 空 | 可选 AnySearch API Key；配置后避免免费额度限制 |
 | `HB_TAVILY_API_KEY` | 空 | Tavily Search API Key，也兼容 `TAVILY_API_KEY`；配置后 `web_search` 默认优先使用 Tavily，`research` 只对前两条查询调度，未配置时默认关闭 |
@@ -111,29 +123,39 @@ B:\python2\python.exe -m pip install -r requirements.txt
 
 ## 本地验证
 
+一键本地验证（推荐）：
+
+```powershell
+.\scripts\check.ps1
+```
+
+该脚本会编译检查全部 Python 文件、运行单元测试，并用 `hb-agent.exe` 跑 `hello`、`history`、`platform` 三个自测；可用 `-SkipUnitTests` 或 `-SkipSelftest` 跳过对应部分。脚本通过 `scripts\_python.ps1` 统一查找 Python。
+
+也可以手动运行：
+
 运行完整测试：
 
 ```powershell
-B:\python2\python.exe -m unittest discover -s tests -t . -v
+python -m unittest discover -s tests -t . -v
 ```
 
-当前测试集共 209 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
+当前测试集共 213 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
 
 运行端到端自测（自动启动 mock 网关并在临时目录执行 Agent）：
 
 ```powershell
-B:\python2\python.exe scripts\selftest.py --scenario hello
-B:\python2\python.exe scripts\selftest.py --scenario excel
-B:\python2\python.exe scripts\selftest.py --scenario structured
-B:\python2\python.exe scripts\selftest.py --scenario hello --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario excel --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario quoted --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario plain_text --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario web --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario image --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario history --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario commitment --agent hb-agent.exe
-B:\python2\python.exe scripts\selftest.py --scenario platform --agent hb-agent.exe
+python scripts\selftest.py --scenario hello
+python scripts\selftest.py --scenario excel
+python scripts\selftest.py --scenario structured
+python scripts\selftest.py --scenario hello --agent hb-agent.exe
+python scripts\selftest.py --scenario excel --agent hb-agent.exe
+python scripts\selftest.py --scenario quoted --agent hb-agent.exe
+python scripts\selftest.py --scenario plain_text --agent hb-agent.exe
+python scripts\selftest.py --scenario web --agent hb-agent.exe
+python scripts\selftest.py --scenario image --agent hb-agent.exe
+python scripts\selftest.py --scenario history --agent hb-agent.exe
+python scripts\selftest.py --scenario commitment --agent hb-agent.exe
+python scripts\selftest.py --scenario platform --agent hb-agent.exe
 ```
 
 成功时会打印 `SELFTEST OK scenario=...`。`quoted` 场景验证含空格、引号、换行和反斜杠的 prompt 经原生 exe 启动器后仍能原样传给 Agent；`web` 场景把 mock 的 `/anysearch` 和 `/reader/` 配置为搜索/Jina 端点，验证 Agent 主循环实际调用 `web_search` 和 `web_fetch` 并得到结果；`image` 场景验证 Markdown 图片附件被下载后以 data URL 多模态内容送达模型；`history` 场景验证 Agent 调用 `history` 工具，用“当前读数 + 截止后变化”推导截止日数值；`commitment` 场景模拟模型提交“未能确证”的保守 finish 草稿，验证 Agent 会追加一次无工具的结论承诺审查并提交结论先行版本；`platform` 场景验证 `platform` 工具能通过统一注册层返回由已注册适配器生成的能力声明。
@@ -150,6 +172,14 @@ $env:DEEPSEEK_API_KEY = "sk-替换成你自己的key"
 ```powershell
 .\hb-agent.exe --baseurl "https://<模型网关>/v1" --key "<临时凭据>" prompt "<完整任务提示词>"
 ```
+
+也可以从源码启动同一 Agent：
+
+```powershell
+python -m hb_agent --baseurl "https://<模型网关>/v1" --key "<临时凭据>" prompt "<完整任务提示词>"
+```
+
+当前 Harness Bench 脚本和评测入口仍默认使用 `hb-agent.exe`。
 
 成功时标准输出只包含：
 
@@ -203,11 +233,12 @@ $env:DEEPSEEK_API_KEY = "sk-替换成你自己的key"
 ## 设计说明
 
 - **为什么自研轻量循环**：现成 Agent 框架通常自带模型配置、交互式状态和额外出网行为，难以严格满足六参数调用、非流式请求、唯一结果标记和密钥脱敏要求。当前实现是纯 Python 的轻量工具循环，行为可控，便于针对评测契约调整。
+- **运行期装配与扩展边界**：`runtime.py` 是主入口的默认装配层，显式构造 Web 客户端、平台注册表、检索、历史、工具箱、system prompt 和 tool schema；`tool_registry.py` 只负责基础 schema 与按当前注册表动态追加平台 schema。模块导入时不再创建默认注册表或默认 prompt，`Agent` 可接收显式 prompt/schema，`Toolbox` 可注入依赖；当前默认平台适配器仍全部启用。本阶段只装配仓库内本地受信任组件，未实现外部 skill/connector 自动加载。
 - **时间预算与停止条件**：评测单题上限为 180s，Agent 默认总预算 165s、最后 30s 进入强制收尾；到点后拒绝继续执行工具，只允许一次收尾模型调用。LLM 请求、搜索、抓取、`research` 都接收剩余时间，搜索计划最多 4 条，只把相关性达标的证据计入核验；同一查询/URL/参数命中成功缓存；抓取失败按 URL、`max_chars` 和 `as_of` 组合分别记忆，同一组合首次失败后仍允许再次尝试，连续失败 2 次后冷却 30 秒，冷却结束可再试，历史快照失败不会阻塞普通抓取。Jina 熔断按作用域隔离：`jina-bing`、`jina-ddg` 以及每个抓取目标域名分别计数，连续失败 2 次后仅冷却该入口 30 秒，冷却结束只放行一个半开试探，其他搜索入口、其他域名和直接抓取不受影响。目标是提升通用检索能力，不为具体题目写死答案或绕过平台限制。
 - **上下文预算与恢复**：每次模型调用前按保守估算检查可见上下文（默认上限由 `HB_CONTEXT_TOKENS` 控制）；超出上限时不删除消息，也不破坏 assistant `tool_calls` 与 tool 结果的配对，而是把较早的工具结果裁剪到 4000/1500/500 字符并保留最近工具结果，必要时再压缩过大的工具调用参数和较早的 assistant 文本。模型服务返回 HTTP 400/413 且错误内容表明上下文超限时，Agent 先压缩再最多重试 2 次，而不是直接终止整题；单次模型响应最多执行 `HB_MAX_TOOL_CALLS_PER_STEP` 个工具调用，其余调用会收到成对的“未执行”错误结果，`finish` 始终优先处理。
 - **轨迹与工作目录隔离**：Agent trace 默认写到系统临时目录，并拒绝把 `HB_TRACE_DIR` 设在自身任务工作目录内。评测运行脚本进一步把 Harness 工作目录和 trace 目录分到独立运行目录，避免旧 `题目调用轨迹`/`hb_trace_*.jsonl` 被新一次作答读到；这是工作环境设计，不是针对某道题的规则。
 - **运行轨迹文件保护**：工作目录中的 `题目调用轨迹/`、`HB_PROTECTED_PATHS` 指定的路径以及当前 `hb_trace_*.jsonl` 都被视为受保护路径。`list_dir` 不展示它们，`read_file`/`write_file`/`list_dir` 拒绝访问，目录快照与自动产物发现跳过它们，结果契约也不会把显式或自动发现的受保护路径写入交付 `outputs`。
-- **为什么用原生启动器而不是 PyInstaller**：Agent 的 `run_python` 工具需要真正的 Python 解释器。冻结成单文件程序后 `sys.executable` 指向打包后的 exe，子进程无法继续执行用户代码。因此使用 `launcher.c` 编译的 `hb-agent.exe` 负责定位 Python、把自身目录加入 `PYTHONPATH`、设置 UTF-8，然后以 `-m hb_agent.main` 启动包。**exe 必须与 `hb_agent/` 目录一起移动，不能只复制 exe。**
+- **为什么用原生启动器而不是 PyInstaller**：Agent 的 `run_python` 工具需要真正的 Python 解释器。冻结成单文件程序后 `sys.executable` 指向打包后的 exe，子进程无法继续执行用户代码。因此使用 `launcher.c` 编译的 `hb-agent.exe` 负责定位 Python（`HB_PYTHON` → 同目录 `.venv` → `PATH`）、把自身目录加入 `PYTHONPATH`、设置 UTF-8，然后以 `-m hb_agent.main` 启动包。**exe 必须与 `hb_agent/` 目录一起移动，不能只复制 exe。**
 - **交付文件自动发现**：如果模型没有提供可用的 `outputs`，Agent 会对比运行前后的工作目录快照，自动列出本轮新增/修改的可交付文件。
 - **结果收尾**：模型通过 `finish(answer, outputs)` 工具完成；若模型直接返回包含 `answer` 字段的 JSON，也会被识别为最终结果。模型连续两次未调用 `finish` 时，会用最后的纯文本回答收尾并自动发现产物。强制收尾调用只向模型暴露 `finish` 工具；若模型仍返回其他工具调用，Agent 不会执行它们，并保留响应中的纯文本或结构化回答。API、网络或 trace 写入等异常才以非 0 退出，且不会输出结果标记。
 - **证据仲裁与结论承诺**：系统提示要求按“主体—属性—口径—时间”分桶证据，对齐问题要求的粒度，并在存在最佳候选时先给结论；不再要求所有事实都凑齐两个独立来源。若模型提交的 `finish` 草稿在开头 260 字符内出现“无法确认/未能确证/证据不足/uncertain/insufficient evidence”等过度保守措辞，Agent 会在剩余时间充足时追加一次无工具的审查调用：复用完整对话历史（并为未返回的 tool_calls 补占位结果），要求模型只输出 `{"decision":"commit"|"abstain","answer":"...","reason":"..."}` JSON。`commit` 且 answer 非空时用其替换草稿，`abstain`、解析失败或审查调用异常时保留原草稿；审查不改变工具结果，不针对具体题目写死答案。可用 `HB_COMMITMENT_REVIEW=0` 关闭；强制收尾路径和时间不足时不会追加审查。
@@ -232,11 +263,11 @@ gcc -O2 -municode -Wall -Wextra -o hb-agent.exe launcher.c
 
 ## 常见问题
 
-1. **`找不到 Python 解释器`**：安装 Python 3.14，或设置环境变量 `HB_PYTHON` 指向 `python.exe`。
+1. **`找不到 Python 解释器`**：安装 Python 3.11+（当前验证 3.14），或设置环境变量 `HB_PYTHON` 指向 `python.exe`，或在启动器同目录创建 `.venv` 并把 Python 放入 `PATH`。
 2. **`ModuleNotFoundError: hb_agent`**：`hb-agent.exe` 被单独复制走了。把 exe 和 `hb_agent/` 放在同一目录，重新从原目录运行。
 3. **没有 `<hb_result>`**：查看退出码和 stderr。模型或网络错误会以退出码 1 结束，参数错误以 2 结束。
 4. **模型返回 400 / 422 且提到 model**：DeepSeek 官方 API 必须带 `model`，本项目在 `api.deepseek.com` 地址下默认使用 `deepseek-chat`，也可以显式设置 `HB_MODEL`。只有网关明确表示不支持 `model` 字段时，客户端才会去掉该字段重试；模型名不存在不会再删除 `model` 字段。
-5. **Office/PDF 处理失败**：确认已执行 `pip install -r requirements.txt`，且 Agent 的 `run_python` 使用的是装有这些包的同一个 Python。
+5. **Office/PDF 处理失败**：确认已执行 `python -m pip install -r requirements.txt`（或 `python -m pip install -e ".[office]" -c requirements.lock`），且 Agent 的 `run_python` 使用的是装有这些包的同一个 Python。
 6. **`web_search` / `web_fetch` / `research` 返回联网错误或证据不足**：先确认 `beautifulsoup4`、`lxml` 已安装；某些搜索源会触发免费额度限制或验证码（Tavily、AnySearch、百度、今日头条、Bing、Jina 都可能），Agent 会自动换源。使用 `run_bench.ps1` 时，启动前会先跑一次 `scripts/check_providers.py`，Key 无效会在整场评测开始前报错；单独运行 Agent 时可设置 `HB_TAVILY_API_KEY`（或 `TAVILY_API_KEY`）、`HB_ANYSEARCH_KEY` / `HB_JINA_API_KEY` 减少限流。Tavily 出现 401/403/429/432/433 时本次运行会停用它并换源，请检查 Key、余额和配额；没有 Key 时可用 `HB_TAVILY_KEYLESS=1` 尝试 keyless 模式，但可能受 IP 限流。如果所在网络需要代理，设置 `HTTP_PROXY` / `HTTPS_PROXY`，或启用系统代理。Agent 不会在错误信息中泄露凭据。
 7. **图片题反复用 `run_python` 分析像素或预检失败**：确认模型支持 OpenAI 兼容的 `image_url` 多模态输入。图片下载或格式处理失败时，stderr 会记录“预处理失败”，可检查 `HB_IMAGE_*` 相关变量与网络；若网关返回 `当前题目达到模型调用上限`，该题模型调用额度已耗尽，Agent 不会重试这一配额错误，需要重新开始题目/预检流程。
 8. **单题跑到 3 分钟左右直接超时、没有 `<hb_result>`**：这是评测时限，不是协议错误。Agent 默认 165s 总预算并在最后 30s 强制收尾；可通过 `HB_TIME_BUDGET` / `HB_FINAL_RESERVE` 收紧（不建议放大到接近或超过 180s）。同时确认 `research`、搜索和抓取没有卡在不可达网络源上。

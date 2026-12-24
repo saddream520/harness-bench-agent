@@ -15,7 +15,8 @@ from hb_agent.platform_registry import (
     PlatformRegistry,
 )
 from hb_agent.prompt import build_system_prompt
-from hb_agent.tools import ToolError, Toolbox, build_tool_schemas
+from hb_agent.tool_registry import build_tool_schemas
+from hb_agent.tools import ToolError, Toolbox
 
 
 class FakeAdapter(PlatformAdapter):
@@ -211,13 +212,12 @@ class PlatformRegistryTests(unittest.TestCase):
             self.assertEqual(len(adapter.find_calls), 1)
 
     def test_platform_schema_is_registered(self) -> None:
-        from hb_agent.tools import TOOL_SCHEMAS
-
-        names = [item["function"]["name"] for item in TOOL_SCHEMAS]
+        schemas = build_tool_schemas(PlatformRegistry.default(object()))
+        names = [item["function"]["name"] for item in schemas]
         self.assertIn("platform", names)
         schema = next(
             item
-            for item in TOOL_SCHEMAS
+            for item in schemas
             if item["function"]["name"] == "platform"
         )
         actions = schema["function"]["parameters"]["properties"]["action"]["enum"]

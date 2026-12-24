@@ -9,10 +9,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 
-$python = if ($env:HB_PYTHON) { $env:HB_PYTHON } else { "B:\python2\python.exe" }
-if (-not (Test-Path -LiteralPath $python)) {
-    throw "找不到 Python：$python。请设置环境变量 HB_PYTHON。"
-}
+. (Join-Path $PSScriptRoot "_python.ps1")
+$python = Resolve-ProjectPython -ProjectRoot $root
 
 $key = [Environment]::GetEnvironmentVariable("DEEPSEEK_API_KEY")
 if ([string]::IsNullOrWhiteSpace($key)) {

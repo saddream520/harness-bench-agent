@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$DataId = "websearch-bench@v2",
     [string]$HarnessPath = "",
@@ -11,23 +11,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-
-function Resolve-PythonForProviderCheck {
-    if (-not [string]::IsNullOrWhiteSpace($env:HB_PYTHON)) {
-        if (-not (Test-Path -LiteralPath $env:HB_PYTHON -PathType Leaf)) {
-            throw "HB_PYTHON points to a missing file: $env:HB_PYTHON"
-        }
-        return (Resolve-Path -LiteralPath $env:HB_PYTHON).Path
-    }
-    if (Test-Path -LiteralPath "B:\python2\python.exe" -PathType Leaf) {
-        return "B:\python2\python.exe"
-    }
-    $command = Get-Command python.exe -ErrorAction SilentlyContinue
-    if ($command) {
-        return $command.Source
-    }
-    throw "Python interpreter not found for the provider check. Set HB_PYTHON or use -SkipProviderCheck."
-}
+. (Join-Path $PSScriptRoot "_python.ps1")
 
 function Import-TavilyEnvironment {
     $loaded = @()
@@ -99,7 +83,7 @@ if ($SkipProviderCheck) {
     Write-Host "[provider-check] Skipping Tavily precheck (-SkipProviderCheck)."
 }
 else {
-    $python = Resolve-PythonForProviderCheck
+    $python = Resolve-ProjectPython -ProjectRoot $projectRoot
     $providerEnv = @(Import-TavilyEnvironment)
     Write-Host "[provider-check] Checking Tavily (one minimal search request) ..."
     & $python (Join-Path $projectRoot "scripts\check_providers.py")

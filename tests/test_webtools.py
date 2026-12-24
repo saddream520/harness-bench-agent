@@ -15,7 +15,8 @@ from urllib.parse import quote, urlparse
 
 import requests
 
-from hb_agent.tools import TOOL_SCHEMAS, Toolbox
+from hb_agent.tool_registry import BASE_TOOL_SCHEMAS
+from hb_agent.tools import Toolbox
 from hb_agent.webtools import (
     WebClient,
     WebError,
@@ -346,11 +347,13 @@ class WebToolTests(unittest.TestCase):
         self.assertEqual(fetch["max_chars"], 2000)
 
     def test_web_schemas_are_exposed(self) -> None:
-        names = {item["function"]["name"] for item in TOOL_SCHEMAS}
+        names = {item["function"]["name"] for item in BASE_TOOL_SCHEMAS}
         self.assertIn("web_search", names)
         self.assertIn("web_fetch", names)
         web_fetch = next(
-            item for item in TOOL_SCHEMAS if item["function"]["name"] == "web_fetch"
+            item
+            for item in BASE_TOOL_SCHEMAS
+            if item["function"]["name"] == "web_fetch"
         )
         properties = web_fetch["function"]["parameters"]["properties"]
         self.assertIn("as_of", properties)

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from hb_agent.agent import Agent
 from hb_agent.redact import Redactor
+from hb_agent.tool_registry import BASE_TOOL_SCHEMAS
 from hb_agent.trace import TraceWriter
 
 
@@ -30,6 +31,9 @@ class _FakeToolbox:
 
     def set_deadline(self, deadline: float | None) -> None:
         self.deadline = deadline
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return BASE_TOOL_SCHEMAS
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
         self.calls.append((name, arguments))
@@ -133,6 +137,49 @@ class AgentTimeBudgetTests(unittest.TestCase):
                 for schema in llm.calls[1]["tools"]
             },
             {"finish"},
+        )
+
+    def test_unregistered_tool_is_not_executed(self) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("not_a_real_tool", {})],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {"answer": "已拒绝未知工具", "outputs": []},
+                        "call_finish",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses)
+        agent = Agent(
+            prompt="测试未知工具",
+            llm=llm,  # type: ignore[arg-type]
+            trace=self._trace(),
+            toolbox=self.toolbox,  # type: ignore[arg-type]
+            max_steps=10,
+            log=lambda _message: None,
+            time_budget=10,
+            final_reserve=3,
+            clock=self.clock,
+        )
+        result = agent.run()
+        self.assertEqual(result["answer"], "已拒绝未知工具")
+        self.assertEqual(self.toolbox.calls, [])
+        review_messages = [
+            message
+            for message in llm.calls[1]["messages"]
+            if message.get("role") == "tool"
+        ]
+        self.assertTrue(
+            any("未知工具" in message["content"] for message in review_messages)
         )
 
     def test_forced_finish_accepts_structured_text_with_ignored_tool_call(

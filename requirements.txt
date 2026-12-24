@@ -1,9 +1,4 @@
-requests
-beautifulsoup4
-lxml
-openpyxl
-python-docx
-python-pptx
-pypdf
-Pillow
-pandas
+# Compatibility entry point: keep this file installable with `pip install -r`.
+# Prefer `python -m pip install -e ".[office]" -c requirements.lock` for the
+# pinned project install. This file remains a full environment shortcut.
+-r requirements.lock

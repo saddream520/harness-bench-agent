@@ -1,0 +1,43 @@
+﻿[CmdletBinding()]
+param(
+    [switch]$SkipSelftest,
+    [switch]$SkipUnitTests
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
+. (Join-Path $PSScriptRoot "_python.ps1")
+$python = Resolve-ProjectPython -ProjectRoot $root
+
+Write-Host "[1/3] 编译检查..."
+& $python -m compileall -q hb_agent scripts tests
+if ($LASTEXITCODE -ne 0) {
+    throw "compileall 未通过。"
+}
+
+if (-not $SkipUnitTests) {
+    Write-Host "[2/3] 运行单元测试..."
+    $env:PYTHONPATH = $root
+    & $python -m unittest discover -s tests -t . -q
+    if ($LASTEXITCODE -ne 0) {
+        throw "单元测试未通过。"
+    }
+}
+
+if (-not $SkipSelftest) {
+    Write-Host "[3/3] 运行 mock 端到端自测..."
+    $agent = Join-Path $root "hb-agent.exe"
+    $agentArgs = @()
+    if (Test-Path -LiteralPath $agent -PathType Leaf) {
+        $agentArgs = @("--agent", $agent)
+    }
+    foreach ($scenario in @("hello", "history", "platform")) {
+        & $python (Join-Path $PSScriptRoot "selftest.py") --scenario $scenario @agentArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "selftest 未通过：$scenario"
+        }
+    }
+}
+
+Write-Host "CHECK OK"

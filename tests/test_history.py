@@ -8,7 +8,8 @@ from typing import Any
 
 from hb_agent.history import HistoryError, HistoryResolver
 from hb_agent.timeutil import today_iso
-from hb_agent.tools import TOOL_SCHEMAS, Toolbox
+from hb_agent.tool_registry import BASE_TOOL_SCHEMAS
+from hb_agent.tools import Toolbox
 from hb_agent.webtools import WebError
 
 
@@ -559,7 +560,7 @@ class HistoryToolTests(unittest.TestCase):
             self.assertEqual(result["value"], 21132)
 
     def test_history_schema_is_registered(self) -> None:
-        names = {item["function"]["name"] for item in TOOL_SCHEMAS}
+        names = {item["function"]["name"] for item in BASE_TOOL_SCHEMAS}
         self.assertIn("history", names)
 
 

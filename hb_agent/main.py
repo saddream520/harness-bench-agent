@@ -10,7 +10,7 @@ from .agent import Agent, AgentRunError
 from .cli import CliError, USAGE, parse_cli
 from .llm import LLMClient
 from .redact import Redactor, secrets_from_proxy_env, secrets_from_url
-from .tools import Toolbox
+from .runtime import build_runtime
 from .trace import TraceWriter, validate_trace_file
 
 
@@ -73,12 +73,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         trace = _make_trace(cwd, redactor)
         llm = LLMClient(args.baseurl, args.key, redactor)
-        toolbox = Toolbox(cwd)
+        runtime = build_runtime(cwd)
         agent = Agent(
             prompt=args.prompt,
             llm=llm,
             trace=trace,
-            toolbox=toolbox,
+            toolbox=runtime.toolbox,
+            system_prompt=runtime.system_prompt,
+            tool_schemas=runtime.tool_schemas,
             log=log,
         )
         result = agent.run()

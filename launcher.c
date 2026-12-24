@@ -28,6 +28,16 @@ static void directory_of(const wchar_t *path, wchar_t *out, size_t capacity) {
     out[length] = L'\0';
 }
 
+static int join_path(
+    const wchar_t *directory,
+    const wchar_t *relative,
+    wchar_t *out,
+    size_t capacity
+) {
+    int written = _snwprintf(out, capacity, L"%ls\\%ls", directory, relative);
+    return written >= 0 && (size_t)written < capacity;
+}
+
 typedef struct {
     wchar_t *data;
     size_t length;
@@ -145,30 +155,45 @@ int wmain(int argc, wchar_t **argv) {
 
     wchar_t python[32768];
     const wchar_t *configured = _wgetenv(L"HB_PYTHON");
-    if (configured != NULL && configured[0] != L'\0'
-        && file_exists(configured)) {
-        wcsncpy(python, configured, sizeof(python) / sizeof(python[0]) - 1);
-        python[sizeof(python) / sizeof(python[0]) - 1] = L'\0';
-    } else if (file_exists(L"B:\\python2\\python.exe")) {
-        wcsncpy(python, L"B:\\python2\\python.exe",
-                sizeof(python) / sizeof(python[0]) - 1);
-        python[sizeof(python) / sizeof(python[0]) - 1] = L'\0';
-    } else {
-        DWORD found = SearchPathW(
-            NULL,
-            L"python.exe",
-            NULL,
-            (DWORD)(sizeof(python) / sizeof(python[0])),
-            python,
-            NULL
-        );
-        if (found == 0 || found >= sizeof(python) / sizeof(python[0])) {
+    if (configured != NULL && configured[0] != L'\0') {
+        if (!file_exists(configured)) {
             fwprintf(
                 stderr,
-                L"hb-agent: 找不到 Python 解释器；"
-                L"请设置 HB_PYTHON 或把 python.exe 加入 PATH\n"
+                L"hb-agent: HB_PYTHON 指向的 Python 不存在: %ls\n",
+                configured
             );
             return 1;
+        }
+        wcsncpy(python, configured, sizeof(python) / sizeof(python[0]) - 1);
+        python[sizeof(python) / sizeof(python[0]) - 1] = L'\0';
+    } else {
+        wchar_t local_python[32768];
+        if (join_path(
+                directory,
+                L".venv\\Scripts\\python.exe",
+                local_python,
+                sizeof(local_python) / sizeof(local_python[0])
+            ) && file_exists(local_python)) {
+            wcsncpy(python, local_python, sizeof(python) / sizeof(python[0]) - 1);
+            python[sizeof(python) / sizeof(python[0]) - 1] = L'\0';
+        } else {
+            DWORD found = SearchPathW(
+                NULL,
+                L"python.exe",
+                NULL,
+                (DWORD)(sizeof(python) / sizeof(python[0])),
+                python,
+                NULL
+            );
+            if (found == 0 || found >= sizeof(python) / sizeof(python[0])) {
+                fwprintf(
+                    stderr,
+                    L"hb-agent: 找不到 Python 解释器；"
+                    L"请设置 HB_PYTHON、在启动器目录创建 .venv，"
+                    L"或把 python.exe 加入 PATH\n"
+                );
+                return 1;
+            }
         }
     }
 
