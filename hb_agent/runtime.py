@@ -17,6 +17,7 @@ from .skills import SkillRegistry
 from .time_policy import LOCAL_COMPUTE_DEFAULT_TIMEOUT, TimePolicy
 from .tool_registry import tool_names
 from .tools import Toolbox
+from .verification import CompletionGate
 from .webtools import WebClient
 
 
@@ -29,6 +30,7 @@ class Runtime:
     skill_registry: SkillRegistry
     connector_registry: ConnectorRegistry
     time_policy: TimePolicy
+    completion_gate: CompletionGate
 
 
 def _digest(value: Any) -> str:
@@ -48,6 +50,7 @@ def build_runtime(
     skill_registry: SkillRegistry | None = None,
     connector_registry: ConnectorRegistry | None = None,
     time_policy: TimePolicy | None = None,
+    completion_gate: CompletionGate | None = None,
 ) -> Runtime:
     """Assemble the built-in agent components explicitly at the application boundary."""
     policy = time_policy if time_policy is not None else TimePolicy.resolve()
@@ -65,6 +68,7 @@ def build_runtime(
         if connector_registry is not None
         else ConnectorRegistry.from_environment()
     )
+    gate = completion_gate if completion_gate is not None else CompletionGate()
     toolbox = Toolbox(
         cwd,
         allow_outside,
@@ -117,6 +121,7 @@ def build_runtime(
         "system_prompt_sha256": hashlib.sha256(
             system_prompt.encode("utf-8")
         ).hexdigest(),
+        "verifiers": list(gate.registry.names()),
     }
     return Runtime(
         toolbox=toolbox,
@@ -126,4 +131,5 @@ def build_runtime(
         skill_registry=skills,
         connector_registry=connectors,
         time_policy=policy,
+        completion_gate=gate,
     )
