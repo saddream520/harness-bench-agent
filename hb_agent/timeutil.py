@@ -44,6 +44,9 @@ _CUTOFF_ISO_YEAR_RE = re.compile(
     r"((?:19|20)\d{2})(?!\d)",
     re.IGNORECASE,
 )
+_WAYBACK_TIMESTAMP_RE = re.compile(
+    r"/web/(\d{14})(?:[a-z]+_)?/", re.IGNORECASE
+)
 _MONTHS = {
     "jan": 1, "january": 1, "feb": 2, "february": 2,
     "mar": 3, "march": 3, "apr": 4, "april": 4, "may": 5,
@@ -115,6 +118,22 @@ def normalize_date(value: Any, *, end_of_period: bool = True) -> str:
         except (OverflowError, OSError, ValueError):
             return ""
     return ""
+
+
+def extract_wayback_timestamp(url: Any) -> str:
+    """Return the actual 14-digit snapshot timestamp encoded in a Wayback URL."""
+    match = _WAYBACK_TIMESTAMP_RE.search(str(url or ""))
+    return match.group(1) if match else ""
+
+
+def wayback_timestamp_date(timestamp: Any) -> str:
+    """Convert an actual Wayback timestamp (or date) to YYYY-MM-DD."""
+    digits = re.sub(r"\D", "", str(timestamp or ""))
+    if len(digits) < 8:
+        return ""
+    return normalize_date(
+        f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    )
 
 
 def extract_cutoff_hint(text: str) -> str:

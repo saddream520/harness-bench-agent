@@ -18,8 +18,10 @@ from bs4 import BeautifulSoup
 from .timeutil import (
     extract_any_date,
     extract_date_from_text,
+    extract_wayback_timestamp,
     is_after,
     normalize_date,
+    wayback_timestamp_date,
 )
 from .providers.base import ErrorCode, ProviderError, WebError
 
@@ -2345,9 +2347,10 @@ class WebClient:
         if self._archive_disabled:
             errors.append("archive: 已熔断")
             return None
+        as_of_value = normalize_date(as_of) if as_of else ""
         stamp = ""
-        if as_of:
-            stamp = normalize_date(as_of).replace("-", "") + "000000"
+        if as_of_value:
+            stamp = as_of_value.replace("-", "") + "235959"
         snapshot_url = ""
         snapshot_timestamp = ""
         try:
@@ -2378,8 +2381,17 @@ class WebClient:
                 and closest.get("available")
                 and closest.get("url")
             ):
-                snapshot_url = str(closest["url"])
-                snapshot_timestamp = str(closest.get("timestamp") or "")
+                timestamp = str(closest.get("timestamp") or "")
+                closest_date = wayback_timestamp_date(timestamp)
+                if (
+                    as_of_value
+                    and closest_date
+                    and closest_date > as_of_value
+                ):
+                    errors.append("archive: availability 快照晚于截止日")
+                else:
+                    snapshot_url = str(closest["url"])
+                    snapshot_timestamp = timestamp
             else:
                 errors.append("archive: 无可用快照")
         except (requests.RequestException, ValueError, WebError) as exc:
@@ -2388,15 +2400,32 @@ class WebClient:
             snapshot_url = (
                 self.wayback_snapshot_prefix + stamp + "id_/" + url
             )
-            snapshot_timestamp = stamp
+            snapshot_timestamp = ""
         if not snapshot_url:
             self._note_archive_failure()
             return None
         try:
             page = self._read_direct(snapshot_url)
             page = dict(page)
+            actual_timestamp = extract_wayback_timestamp(
+                str(page.get("url") or page.get("final_url") or "")
+            )
+            actual_date = wayback_timestamp_date(actual_timestamp)
+            if as_of_value:
+                if not actual_date:
+                    errors.append(
+                        "archive-snapshot: 快照缺少可核验的时间戳"
+                    )
+                    return None
+                if actual_date > as_of_value:
+                    errors.append(
+                        "archive-snapshot: 实际快照晚于截止日"
+                    )
+                    return None
+            if not actual_timestamp and not as_of_value:
+                actual_timestamp = snapshot_timestamp
             page["source"] = "wayback"
-            page["archive_snapshot"] = snapshot_timestamp or stamp
+            page["archive_snapshot"] = actual_timestamp
             page["archive_url"] = snapshot_url
             return page
         except (requests.RequestException, WebError) as exc:
@@ -2668,7 +2697,10 @@ class WebClient:
             page.get("published_at", "") or ""
         )
         snapshot_date = _snapshot_date(page)
-        effective_date = published or snapshot_date
+        observed = normalize_date(page.get("observed_at")) or str(
+            page.get("observed_at", "") or ""
+        )
+        effective_date = snapshot_date or published or observed
         after_cutoff = (
             is_after(effective_date, as_of_value)
             if as_of_value and effective_date
@@ -2836,7 +2868,10 @@ class WebClient:
             page.get("published_at", "") or ""
         )
         snapshot_date = _snapshot_date(page)
-        effective_date = published or snapshot_date
+        observed = normalize_date(page.get("observed_at")) or str(
+            page.get("observed_at", "") or ""
+        )
+        effective_date = snapshot_date or published or observed
         after_cutoff = (
             is_after(effective_date, as_of_value)
             if as_of_value and effective_date

@@ -162,6 +162,7 @@ class _FakeWeb:
             "url": url,
             "status": 200,
             "title": "2024年春节档票房80.16亿元创新高",
+            "observed_at": "2024-02-18",
             "published_at": "2024-02-18",
             "content": "2024年春节档总票房80.16亿元，观影人次1.63亿。",
             "source": "direct",
@@ -180,6 +181,7 @@ class _DroppedOpenedPageWeb(_FakeWeb):
             "url": url,
             "status": 200,
             "title": "春节档电影市场观察",
+            "observed_at": "2024-02-18",
             "published_at": "2024-02-18",
             "content": "春节档电影市场观察显示，2024年春节档总票房80.16亿元，创历史新高。",
             "source": "direct",
@@ -194,6 +196,7 @@ class _NoNumberPageWeb(_FakeWeb):
             "url": url,
             "status": 200,
             "title": "2024年春节档票房观察",
+            "observed_at": "2024-02-18",
             "published_at": "2024-02-18",
             "content": "春节档电影市场观察显示，整体表现亮眼。",
             "source": "direct",
@@ -209,8 +212,23 @@ class _ConflictingPageWeb(_FakeWeb):
             "url": url,
             "status": 200,
             "title": "2024年春节档总票房",
+            "observed_at": "2024-02-18",
             "published_at": "2024-02-18",
             "content": f"2024年春节档总票房{value}亿元。",
+            "source": "direct",
+        }
+
+
+class _NoObservationDateWeb(_FakeWeb):
+    def fetch_detail(
+        self, url: str, max_chars: int, as_of: str
+    ) -> dict[str, object]:
+        return {
+            "url": url,
+            "status": 200,
+            "title": "2024年春节档票房80.16亿元创新高",
+            "published_at": "2024-02-18",
+            "content": "2024年春节档总票房80.16亿元，观影人次1.63亿。",
             "source": "direct",
         }
 
@@ -359,6 +377,34 @@ class ResearchRunTests(unittest.TestCase):
         self.assertIn("正文未包含所求数值", fetched[0]["acceptance_reasons"])
         self.assertTrue(
             any("证据验收未通过" in gap for gap in payload["gaps"])
+        )
+
+    def test_page_without_observation_date_does_not_get_today(self) -> None:
+        rows = [
+            {
+                "title": "2024年春节档票房80.16亿元创新高",
+                "url": "https://news.example.com/a",
+                "snippet": "2024年春节档总票房80.16亿元。",
+            },
+        ]
+        engine = ResearchEngine(_NoObservationDateWeb(rows))  # type: ignore[arg-type]
+        payload = json.loads(
+            engine.run(
+                "2024年春节档票房是多少",
+                as_of="2024-02-18",
+                max_results=4,
+                open_pages=1,
+            )
+        )
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(payload["coverage"]["accepted_count"], 0)
+        fetched = [item for item in payload["evidence"] if item["fetched"]]
+        self.assertTrue(fetched)
+        self.assertFalse(fetched[0]["accepted"])
+        self.assertFalse(fetched[0].get("observed_at"))
+        self.assertIn(
+            "缺少可核验的观测日期",
+            fetched[0]["acceptance_reasons"],
         )
 
     def test_conflicting_sources_block_ready_and_are_reported(self) -> None:

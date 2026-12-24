@@ -612,29 +612,32 @@ def _snapshot_date(value: Any) -> str:
     return ""
 
 
+def _latest_date(*values: Any) -> str:
+    dates: list[str] = []
+    for value in values:
+        normalized = normalize_date(str(value or ""))
+        if normalized:
+            dates.append(normalized)
+    return max(dates) if dates else ""
+
+
 def _cutoff_verdict(
-    profile: dict[str, Any], item: dict[str, Any]
+    profile: dict[str, Any], selected_date: str
 ) -> tuple[bool, str]:
+    """Check the one date selected for this evidence item.
+
+    Do not search all available dates for one that happens to be before the
+    cutoff: an early publication date must not mask a later observation date.
+    """
     as_of = profile.get("as_of") or ""
     if not as_of:
         return True, ""
-    published = normalize_date(str(item.get("published_at") or ""))
-    snapshot = _snapshot_date(item.get("archive_snapshot"))
-    observed = normalize_date(str(item.get("observed_at") or ""))
-    for date_value in (published, snapshot, observed):
-        if date_value and date_value <= as_of:
-            return True, ""
-    if published or snapshot or observed:
+    date_value = normalize_date(str(selected_date or ""))
+    if date_value and date_value <= as_of:
+        return True, ""
+    if date_value:
         return False, "可核验日期晚于截止日且无合规历史快照"
     return False, "缺少可核验的发布日期或历史快照"
-
-
-def _observed_date(item: dict[str, Any]) -> str:
-    for key in ("observed_at", "published_at"):
-        normalized = normalize_date(str(item.get(key) or ""))
-        if normalized:
-            return normalized
-    return _snapshot_date(item.get("archive_snapshot"))
 
 
 def _source_url(item: dict[str, Any]) -> str:
@@ -801,7 +804,7 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
     if not checks.get("subject_match"):
         reasons.append("正文未命中检索主体")
     numeric_claims: list[dict[str, Any]] = []
-    observed_date = _observed_date(item)
+    observed_date = ""
     source_url = _source_url(item)
     if profile.get("requires_numeric"):
         raw_claims = checks.get("numeric_claims")
@@ -917,10 +920,28 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
             source_url = str(
                 observation_claims[0].get("source_url") or ""
             )
+        observation_dates = [
+            normalize_date(str(claim.get("observed_at") or ""))
+            for claim in observation_claims
+        ]
+        observation_dates = [value for value in observation_dates if value]
+        if observation_dates:
+            observed_date = max(observation_dates)
+        else:
+            observed_date = (
+                _snapshot_date(item.get("archive_snapshot"))
+                or normalize_date(str(item.get("observed_at") or ""))
+            )
         if not observed_date:
             reasons.append("缺少可核验的观测日期")
         if not source_url:
             reasons.append("缺少可核验的来源 URL")
+    else:
+        observed_date = (
+            _snapshot_date(item.get("archive_snapshot"))
+            or normalize_date(str(item.get("published_at") or ""))
+            or normalize_date(str(item.get("observed_at") or ""))
+        )
     if profile.get("requires_date") and not checks.get("has_date"):
         reasons.append("正文未包含所求日期")
     domain = _item_domain(item)
@@ -929,13 +950,12 @@ def assess_item(profile: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]
     source_ok, source_reason = _source_verdict(profile, item, domain)
     if not source_ok:
         reasons.append(source_reason)
-    cutoff_item = item
-    if observed_date:
-        cutoff_item = dict(item)
-        cutoff_item["observed_at"] = observed_date
-    cutoff_ok, cutoff_reason = _cutoff_verdict(profile, cutoff_item)
+    cutoff_ok, cutoff_reason = _cutoff_verdict(profile, observed_date)
     if not cutoff_ok:
-        reasons.append(cutoff_reason)
+        if not (
+            profile.get("requires_numeric") and not observed_date
+        ):
+            reasons.append(cutoff_reason)
     return {
         "accepted": not reasons,
         "reasons": reasons,

@@ -768,7 +768,7 @@ class ResearchEngine:
                 if detail.get("published_at"):
                     candidate["published_at"] = str(detail["published_at"])
                 candidate["observed_at"] = str(
-                    detail.get("observed_at") or today_iso()
+                    detail.get("observed_at") or ""
                 )
                 candidate["observations"] = list(
                     detail.get("observations") or []

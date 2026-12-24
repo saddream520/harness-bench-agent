@@ -26,6 +26,38 @@ MAX_SNAPSHOT_FILES = 20_000
 MAX_HISTORY_INPUT = 5 * 1024 * 1024
 FETCH_FAILURE_THRESHOLD = 2
 FETCH_FAILURE_COOLDOWN_SECONDS = 30.0
+JSON_TOOL_NAMES = frozenset(
+    {"web_search", "web_fetch", "research", "history", "platform"}
+)
+JSON_PROTECTED_KEYS = frozenset(
+    {
+        "status",
+        "coverage",
+        "conflict",
+        "conflicts",
+        "url",
+        "final_url",
+        "source",
+        "sources",
+        "source_url",
+        "error_code",
+        "error",
+        "provider",
+        "as_of",
+        "after_cutoff",
+        "observed_at",
+        "published_at",
+        "archive_snapshot",
+        "archive_url",
+        "id",
+        "metric",
+        "metric_label",
+        "unit",
+        "truncated",
+    }
+)
+JSON_TEXT_MARKER = "\n...[内容过长，已截断]...\n"
+JSON_METADATA_RESERVE = 128
 
 SKIP_DIRS = {
     ".git",
@@ -99,6 +131,182 @@ def truncate_text(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
     head = budget // 2
     tail = budget - head
     return text[:head] + marker + (text[-tail:] if tail else "")
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_refs(
+    value: Any, *, include_protected: bool
+) -> tuple[list[tuple[Any, Any, str]], list[tuple[Any, Any, list[Any]]]]:
+    strings: list[tuple[Any, Any, str]] = []
+    lists: list[tuple[Any, Any, list[Any]]] = []
+
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if (
+                    not include_protected
+                    and str(key) in JSON_PROTECTED_KEYS
+                ):
+                    continue
+                if isinstance(child, str):
+                    strings.append((node, key, child))
+                elif isinstance(child, list):
+                    lists.append((node, key, child))
+                visit(child)
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                if isinstance(child, str):
+                    strings.append((node, index, child))
+                elif isinstance(child, list):
+                    lists.append((node, index, child))
+                visit(child)
+
+    visit(value)
+    return strings, lists
+
+
+def _clip_json_text(value: str) -> str:
+    target = max(40, len(value) // 2)
+    budget = target - len(JSON_TEXT_MARKER)
+    if budget <= 0:
+        return value[:target]
+    head = max(1, (budget * 2) // 3)
+    tail = budget - head
+    return (
+        value[:head]
+        + JSON_TEXT_MARKER
+        + (value[-tail:] if tail else "")
+    )
+
+
+def _trim_json_strings(
+    value: Any, limit: int, *, include_protected: bool
+) -> None:
+    while len(_compact_json(value)) > limit:
+        strings, _ = _json_refs(
+            value, include_protected=include_protected
+        )
+        if not strings:
+            return
+        parent, key, current = max(strings, key=lambda ref: len(ref[2]))
+        if len(current) <= 80:
+            return
+        parent[key] = _clip_json_text(current)
+
+
+def _trim_json_lists(
+    value: Any, limit: int, *, include_protected: bool
+) -> int:
+    omitted = 0
+    while len(_compact_json(value)) > limit:
+        _, lists = _json_refs(
+            value, include_protected=include_protected
+        )
+        lists = [ref for ref in lists if ref[2]]
+        if not lists:
+            break
+        parent, key, current = max(
+            lists, key=lambda ref: len(_compact_json(ref[2]))
+        )
+        original = list(current)
+        low, high = 0, len(original)
+        while low < high:
+            middle = (low + high + 1) // 2
+            current[:] = original[:middle]
+            if len(_compact_json(value)) <= limit:
+                low = middle
+            else:
+                high = middle - 1
+        current[:] = original[:low]
+        dropped = len(original) - low
+        if dropped <= 0:
+            break
+        omitted += dropped
+    return omitted
+
+
+def fit_json_budget(
+    payload: str, limit: int = MAX_TOOL_OUTPUT
+) -> str:
+    """Keep JSON tool output parseable and within ``limit`` characters.
+
+    The original string is returned when it already fits.  Oversized output
+    keeps protected metadata, trims long body text from the middle (head and
+    tail remain visible), then drops list entries from the tail only as needed.
+    The final length is measured *after* JSON serialization, not by estimating
+    raw characters.
+    """
+    if not isinstance(payload, str):
+        raise ToolError("JSON 工具输出必须是字符串")
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError) as exc:
+        raise ToolError("JSON 工具输出无法解析，拒绝返回非法 JSON") from exc
+    if len(payload) <= limit:
+        return payload
+
+    is_object = isinstance(data, dict)
+    reserve = JSON_METADATA_RESERVE if is_object else 0
+    trim_limit = max(1, limit - reserve)
+    if is_object:
+        data["truncated"] = True
+
+    omitted = 0
+    if len(_compact_json(data)) > trim_limit:
+        _trim_json_strings(
+            data, trim_limit, include_protected=False
+        )
+        omitted += _trim_json_lists(
+            data, trim_limit, include_protected=False
+        )
+    if len(_compact_json(data)) > trim_limit:
+        # Metadata itself is unusually large.  Keep its keys and shape, but
+        # allow the same bounded trimming as a last resort instead of returning
+        # an oversized or syntactically invalid payload.
+        _trim_json_strings(data, trim_limit, include_protected=True)
+        omitted += _trim_json_lists(
+            data, trim_limit, include_protected=True
+        )
+
+    if is_object and omitted:
+        existing = data.get("omitted_count")
+        if isinstance(existing, int) and not isinstance(existing, bool):
+            omitted += max(0, existing)
+        data["omitted_count"] = omitted
+
+    result = _compact_json(data)
+    if len(result) <= limit:
+        return result
+
+    # Extremely wide dictionaries of protected/large keys can still exceed the
+    # budget after all values were bounded.  Fall back to a valid metadata
+    # envelope; do not slice the serialized JSON text.
+    fallback: dict[str, Any] = {"truncated": True}
+    if omitted:
+        fallback["omitted_count"] = omitted
+    if is_object:
+        for key in (
+            "status",
+            "conflict",
+            "error_code",
+            "url",
+            "final_url",
+            "source",
+            "error",
+        ):
+            if key in data and isinstance(
+                data[key], (str, int, float, bool, type(None))
+            ):
+                fallback[key] = data[key]
+    result = _compact_json(fallback)
+    if len(result) > limit:
+        result = _compact_json({"truncated": True})
+    if len(result) > limit:
+        result = "{}"
+    return result
 
 
 def decode_bytes(raw: bytes) -> str:
@@ -297,7 +505,10 @@ class Toolbox:
         if handler is None:
             raise ToolError(f"未知工具: {name}")
         try:
-            return truncate_text(handler(arguments))
+            result = handler(arguments)
+            if name in JSON_TOOL_NAMES:
+                return fit_json_budget(result)
+            return truncate_text(result)
         except ToolError:
             raise
         except Exception as exc:  # Keep tool failures in the model loop.

@@ -10,9 +10,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 from hb_agent.tools import (
+    MAX_TOOL_OUTPUT,
     ToolError,
     Toolbox,
     auto_output_candidates,
+    fit_json_budget,
     snapshot_files,
     truncate_text,
 )
@@ -61,6 +63,29 @@ class _StubWeb:
                 "status": 200,
                 "source": "direct",
                 "content": "示例正文",
+                "max_chars": max_chars,
+                "as_of": as_of,
+            },
+            ensure_ascii=False,
+        )
+
+
+class _HugeStubWeb(_StubWeb):
+    def fetch(
+        self,
+        url: str,
+        max_chars: int,
+        as_of: str | None = None,
+    ) -> str:
+        self.fetch_calls += 1
+        self.last_max_chars = max_chars
+        self.last_as_of = as_of
+        return json.dumps(
+            {
+                "url": url,
+                "status": 200,
+                "source": "direct",
+                "content": "HEAD" + ("长正文" * 12_000) + "TAIL",
                 "max_chars": max_chars,
                 "as_of": as_of,
             },
@@ -332,6 +357,124 @@ class ToolTests(unittest.TestCase):
                 {"query": "时间预算耗尽测试", "max_results": 3},
             )
         self.assertEqual(web.search_calls, 0)
+
+    def test_fit_json_budget_preserves_metadata_and_is_valid_json(self) -> None:
+        data = {
+            "status": "partial",
+            "coverage": {
+                "accepted_count": 1,
+                "fetched_count": 2,
+            },
+            "conflict": True,
+            "conflicts": [
+                {
+                    "metric": "answer_count",
+                    "unit": "个",
+                    "sources": [
+                        "https://example.com/a",
+                        "https://example.com/b",
+                    ],
+                }
+            ],
+            "url": "https://example.com/a",
+            "source": "zhihu",
+            "error_code": "quota_exhausted",
+            "content": "HEAD" + ("长正文" * 12_000) + "TAIL",
+            "results": [
+                {
+                    "title": f"结果{i}",
+                    "url": f"https://example.com/{i}",
+                    "snippet": "短摘要",
+                }
+                for i in range(1_200)
+            ],
+        }
+        raw = json.dumps(data, ensure_ascii=False)
+        self.assertGreater(len(raw), MAX_TOOL_OUTPUT)
+
+        fitted = fit_json_budget(raw)
+        self.assertLessEqual(len(fitted), MAX_TOOL_OUTPUT)
+        parsed = json.loads(fitted)
+        for key in (
+            "status",
+            "coverage",
+            "conflict",
+            "conflicts",
+            "url",
+            "source",
+            "error_code",
+        ):
+            self.assertEqual(parsed[key], data[key])
+        self.assertTrue(parsed["truncated"])
+        self.assertTrue(parsed["omitted_count"] > 0)
+        self.assertLess(len(parsed["results"]), len(data["results"]))
+        self.assertIn("HEAD", parsed["content"])
+        self.assertIn("TAIL", parsed["content"])
+        self.assertIn("已截断", parsed["content"])
+
+    def test_fit_json_budget_leaves_short_json_unchanged(self) -> None:
+        payload = json.dumps(
+            {"status": "ok", "content": "短内容"},
+            ensure_ascii=False,
+        )
+        self.assertEqual(fit_json_budget(payload), payload)
+
+        with self.assertRaises(ToolError):
+            fit_json_budget("{" + "x" * MAX_TOOL_OUTPUT)
+
+    def test_json_tool_dispatch_uses_budget(self) -> None:
+        payload = json.dumps(
+            {
+                "status": "ok",
+                "content": "HEAD" + ("长文本" * 8_000) + "TAIL",
+            },
+            ensure_ascii=False,
+        )
+        handlers = {
+            "web_search": "_web_search",
+            "web_fetch": "_web_fetch",
+            "research": "_research",
+            "history": "_history",
+            "platform": "_platform",
+        }
+        for tool_name, handler_name in handlers.items():
+            with self.subTest(tool_name=tool_name):
+                with mock.patch.object(
+                    self.toolbox,
+                    handler_name,
+                    return_value=payload,
+                ):
+                    result = self.toolbox.execute(tool_name, {})
+                self.assertLessEqual(len(result), MAX_TOOL_OUTPUT)
+                parsed = json.loads(result)
+                self.assertTrue(parsed["truncated"])
+                self.assertEqual(parsed["status"], "ok")
+
+        with mock.patch.object(
+            self.toolbox,
+            "_run_python",
+            return_value="A" * 25_000,
+        ):
+            result = self.toolbox.execute("run_python", {})
+        self.assertLessEqual(len(result), MAX_TOOL_OUTPUT)
+        self.assertIn("已截断", result)
+
+    def test_large_fetch_cache_hit_returns_valid_budgeted_json(self) -> None:
+        web = _HugeStubWeb()
+        self.toolbox.web = web  # type: ignore[assignment]
+        arguments = {"url": "https://example.com/huge"}
+        first_raw = self.toolbox.execute("web_fetch", arguments)
+        second_raw = self.toolbox.execute("web_fetch", arguments)
+        self.assertEqual(web.fetch_calls, 1)
+        self.assertLessEqual(len(first_raw), MAX_TOOL_OUTPUT)
+        self.assertLessEqual(len(second_raw), MAX_TOOL_OUTPUT)
+        first = json.loads(first_raw)
+        second = json.loads(second_raw)
+        self.assertTrue(first["truncated"])
+        self.assertTrue(second["cached"])
+        self.assertTrue(second["truncated"])
+        self.assertIn("HEAD", first["content"])
+        self.assertIn("TAIL", first["content"])
 
 
 if __name__ == "__main__":

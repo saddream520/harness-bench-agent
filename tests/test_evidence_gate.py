@@ -29,6 +29,7 @@ class EvidenceGateTests(unittest.TestCase):
             "trust": "news",
             "platform": "",
             "fetched": True,
+            "observed_at": "2024-02-18",
             "published_at": "2024-02-18",
             "excerpt": "春节档电影市场观察显示，春节档影片供给丰富，观众口碑良好。",
         }
@@ -103,7 +104,7 @@ class EvidenceGateTests(unittest.TestCase):
         verdict = assess_item(platform_profile, platform_item)
         self.assertTrue(verdict["accepted"], verdict)
 
-    def test_cutoff_requires_verifiable_date_not_after_as_of(self) -> None:
+    def test_cutoff_uses_metric_appropriate_effective_date(self) -> None:
         profile = build_profile(
             "截至2026年12月9日，A的累计值是多少",
             "截至2026年12月9日 A的累计值",
@@ -124,17 +125,79 @@ class EvidenceGateTests(unittest.TestCase):
             },
             "excerpt": "A 的累计值为 100 个。",
         }
-        late = {**base, "published_at": "2026-12-15"}
-        verdict = assess_item(profile, late)
+        published_late = {**base, "published_at": "2026-12-15"}
+        verdict = assess_item(profile, published_late)
+        self.assertFalse(verdict["accepted"])
+        self.assertIn("缺少可核验的观测日期", verdict["reasons"])
+
+        observed_late = {**base, "observed_at": "2026-12-15"}
+        verdict = assess_item(profile, observed_late)
         self.assertFalse(verdict["accepted"])
         self.assertIn("可核验日期晚于截止日且无合规历史快照", verdict["reasons"])
 
-        snapshot = {**late, "archive_snapshot": "20261205"}
-        verdict = assess_item(profile, snapshot)
+        snapshot_early = {**observed_late, "archive_snapshot": "20261205"}
+        verdict = assess_item(profile, snapshot_early)
         self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["observed_at"], "2026-12-05")
+
+        observed_early = {
+            **base,
+            "published_at": "2026-12-15",
+            "observed_at": "2026-12-01",
+        }
+        verdict = assess_item(profile, observed_early)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["observed_at"], "2026-12-01")
+
+        published_early = {
+            **base,
+            "published_at": "2026-12-01",
+            "observed_at": "2026-12-15",
+        }
+        verdict = assess_item(profile, published_early)
+        self.assertFalse(verdict["accepted"])
+        self.assertIn("可核验日期晚于截止日且无合规历史快照", verdict["reasons"])
 
         no_date = {**base}
         verdict = assess_item(profile, no_date)
+        self.assertFalse(verdict["accepted"])
+        self.assertIn("缺少可核验的观测日期", verdict["reasons"])
+
+        non_numeric = build_profile(
+            "A 的位置在哪里",
+            "A 的位置",
+            "2026-12-09",
+        )
+        self.assertFalse(non_numeric["requires_numeric"])
+        non_numeric_base = {
+            **base,
+            "content_checks": {
+                "subject_match": True,
+                "has_number": False,
+                "has_date": True,
+            },
+            "excerpt": "A 的位置在北方。",
+        }
+        snapshot_first = {
+            **non_numeric_base,
+            "archive_snapshot": "20261205",
+            "published_at": "2026-12-15",
+        }
+        verdict = assess_item(non_numeric, snapshot_first)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["observed_at"], "2026-12-05")
+
+        published_second = {
+            **non_numeric_base,
+            "published_at": "2026-12-01",
+            "observed_at": "2026-12-15",
+        }
+        verdict = assess_item(non_numeric, published_second)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["observed_at"], "2026-12-01")
+
+        non_numeric_no_date = {**non_numeric_base}
+        verdict = assess_item(non_numeric, non_numeric_no_date)
         self.assertFalse(verdict["accepted"])
         self.assertIn("缺少可核验的发布日期或历史快照", verdict["reasons"])
 
@@ -553,6 +616,53 @@ class EvidenceGateTests(unittest.TestCase):
             "不同来源的同一指标数值冲突",
             result["items"]["E2"]["reasons"],
         )
+
+    def test_numeric_uses_latest_structured_observation_date(self) -> None:
+        question = "赵泠在知乎共计回答多少个问题？"
+        profile = build_profile(question, question, "2026-12-20")
+
+        def observation(observed_at: str) -> dict[str, object] | None:
+            return make_observation(
+                subject_id="zhihu:lengz",
+                subject_name="赵泠",
+                metric_key="answer_count",
+                metric_label="回答数",
+                value=123,
+                unit="个",
+                observed_at=observed_at,
+                source_url="https://www.zhihu.com/people/lengz",
+                source_type="zhihu-api",
+                platform="zhihu",
+            )
+
+        item = {
+            "id": "E1",
+            "title": "赵泠在知乎的个人主页",
+            "url": "https://www.zhihu.com/people/lengz",
+            "domain": "www.zhihu.com",
+            "trust": "platform",
+            "platform": "zhihu",
+            "fetched": True,
+            "excerpt": "赵泠在知乎的个人主页",
+            "observations": [
+                observation("2026-12-17"),
+                observation("2026-12-19"),
+            ],
+        }
+        verdict = assess_item(profile, item)
+        self.assertTrue(verdict["accepted"], verdict)
+        self.assertEqual(verdict["observed_at"], "2026-12-19")
+
+        future_date_item = {
+            **item,
+            "observations": [
+                observation("2026-12-17"),
+                observation("2026-12-21"),
+            ],
+        }
+        verdict = assess_item(profile, future_date_item)
+        self.assertFalse(verdict["accepted"])
+        self.assertIn("结构化观测日期晚于截止日", verdict["reasons"])
 
 
 if __name__ == "__main__":
