@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,8 @@ MAX_PROCESS_OUTPUT = 12_000
 MAX_DIR_ENTRIES = 200
 MAX_SNAPSHOT_FILES = 20_000
 MAX_HISTORY_INPUT = 5 * 1024 * 1024
+FETCH_FAILURE_THRESHOLD = 2
+FETCH_FAILURE_COOLDOWN_SECONDS = 30.0
 
 SKIP_DIRS = {
     ".git",
@@ -77,6 +81,13 @@ DELIVERABLE_SUFFIXES = {
 
 class ToolError(Exception):
     pass
+
+
+@dataclass
+class _FetchFailure:
+    failures: int
+    error: str
+    last_failed_at: float
 
 
 def truncate_text(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
@@ -179,7 +190,7 @@ class Toolbox:
         self._deadline: float | None = None
         self._search_cache: dict[tuple[str, int], str] = {}
         self._fetch_cache: dict[tuple[str, int, str], str] = {}
-        self._fetch_failures: dict[str, str] = {}
+        self._fetch_failures: dict[tuple[str, int, str], _FetchFailure] = {}
         self._research_cache: dict[str, str] = {}
         self._history_cache: dict[str, str] = {}
         self._platform_cache: dict[str, str] = {}
@@ -453,12 +464,22 @@ class Toolbox:
             raise ToolError("as_of 必须是 YYYY-MM-DD 字符串")
         as_of_text = as_of.strip() if as_of and as_of.strip() else ""
         normalized = real_url(url) or url
-        if normalized in self._fetch_failures:
-            raise ToolError(
-                "该 URL 在本次运行中已抓取失败，不再重复抓取；"
-                f"请换来源或换路: {self._fetch_failures[normalized]}"
-            )
         cache_key = (normalized, max_chars, as_of_text)
+        failure = self._fetch_failures.get(cache_key)
+        if failure is not None and failure.failures >= FETCH_FAILURE_THRESHOLD:
+            remaining = (
+                failure.last_failed_at
+                + FETCH_FAILURE_COOLDOWN_SECONDS
+                - time.monotonic()
+            )
+            if remaining > 0:
+                wait = max(1, math.ceil(remaining))
+                raise ToolError(
+                    "该 URL 在本轮相同参数下已连续抓取失败 "
+                    f"{failure.failures} 次，约 {wait} 秒后才允许再次重试；"
+                    "请先换来源、换参数或改用其他线索: "
+                    f"{failure.error}"
+                )
         if cache_key in self._fetch_cache:
             return self._repeat_response(
                 self._fetch_cache[cache_key],
@@ -471,8 +492,13 @@ class Toolbox:
             else:
                 result = self.web.fetch(normalized, max_chars)
         except Exception as exc:
-            self._fetch_failures[normalized] = str(exc)[:300]
+            self._fetch_failures[cache_key] = _FetchFailure(
+                failures=(failure.failures + 1 if failure is not None else 1),
+                error=str(exc)[:300],
+                last_failed_at=time.monotonic(),
+            )
             raise
+        self._fetch_failures.pop(cache_key, None)
         self._fetch_cache[cache_key] = result
         return result
 

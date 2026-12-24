@@ -5,6 +5,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from hb_agent.tools import (
     ToolError,
@@ -144,22 +146,117 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(second["cached"])
         self.assertIn("note", second)
 
-    def test_failed_fetch_is_not_retried(self) -> None:
+    def test_failed_fetch_retries_then_cools_down(self) -> None:
         web = _StubWeb()
         web.fail = True
         self.toolbox.web = web  # type: ignore[assignment]
-        with self.assertRaises(ToolError):
-            self.toolbox.execute(
-                "web_fetch",
-                {"url": "https://example.com/broken"},
+        now = [1000.0]
+        with mock.patch(
+            "hb_agent.tools.time",
+            SimpleNamespace(monotonic=lambda: now[0]),
+        ):
+            for _ in range(2):
+                with self.assertRaises(ToolError):
+                    self.toolbox.execute(
+                        "web_fetch",
+                        {"url": "https://example.com/broken"},
+                    )
+            with self.assertRaises(ToolError) as context:
+                self.toolbox.execute(
+                    "web_fetch",
+                    {"url": "https://example.com/broken"},
+                )
+            self.assertEqual(web.fetch_calls, 2)
+            self.assertIn("才允许再次重试", str(context.exception))
+            self.assertIn("约 30 秒后", str(context.exception))
+
+            web.fail = False
+            now[0] += 31.0
+            result = json.loads(
+                self.toolbox.execute(
+                    "web_fetch",
+                    {"url": "https://example.com/broken"},
+                )
             )
-        with self.assertRaises(ToolError) as context:
-            self.toolbox.execute(
-                "web_fetch",
-                {"url": "https://example.com/broken"},
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(web.fetch_calls, 3)
+        self.assertNotIn(
+            ("https://example.com/broken", 12_000, ""),
+            self.toolbox._fetch_failures,
+        )
+
+    def test_fetch_failure_memory_is_scoped_by_as_of(self) -> None:
+        web = _StubWeb()
+        web.fail = True
+        self.toolbox.web = web  # type: ignore[assignment]
+        now = [1000.0]
+        with mock.patch(
+            "hb_agent.tools.time",
+            SimpleNamespace(monotonic=lambda: now[0]),
+        ):
+            for _ in range(2):
+                with self.assertRaises(ToolError):
+                    self.toolbox.execute(
+                        "web_fetch",
+                        {
+                            "url": "https://example.com/article",
+                            "as_of": "2026-12-09",
+                        },
+                    )
+            with self.assertRaises(ToolError):
+                self.toolbox.execute(
+                    "web_fetch",
+                    {
+                        "url": "https://example.com/article",
+                        "as_of": "2026-12-09",
+                    },
+                )
+            self.assertEqual(web.fetch_calls, 2)
+            web.fail = False
+            result = json.loads(
+                self.toolbox.execute(
+                    "web_fetch",
+                    {"url": "https://example.com/article"},
+                )
             )
-        self.assertEqual(web.fetch_calls, 1)
-        self.assertIn("已抓取失败", str(context.exception))
+        self.assertEqual(result["status"], 200)
+        self.assertIsNone(result["as_of"])
+        self.assertEqual(web.fetch_calls, 3)
+
+    def test_fetch_failure_memory_is_scoped_by_max_chars(self) -> None:
+        web = _StubWeb()
+        web.fail = True
+        self.toolbox.web = web  # type: ignore[assignment]
+        now = [1000.0]
+        with mock.patch(
+            "hb_agent.tools.time",
+            SimpleNamespace(monotonic=lambda: now[0]),
+        ):
+            for _ in range(2):
+                with self.assertRaises(ToolError):
+                    self.toolbox.execute(
+                        "web_fetch",
+                        {"url": "https://example.com/article"},
+                    )
+            with self.assertRaises(ToolError):
+                self.toolbox.execute(
+                    "web_fetch",
+                    {"url": "https://example.com/article"},
+                )
+            self.assertEqual(web.fetch_calls, 2)
+            web.fail = False
+            result = json.loads(
+                self.toolbox.execute(
+                    "web_fetch",
+                    {
+                        "url": "https://example.com/article",
+                        "max_chars": 20_000,
+                    },
+                )
+            )
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(result["max_chars"], 20_000)
+        self.assertEqual(web.fetch_calls, 3)
 
     def test_web_fetch_forwards_as_of_and_aligns_output_cap(self) -> None:
         web = _StubWeb()
