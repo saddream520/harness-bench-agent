@@ -15,6 +15,7 @@ from .evidence import (
     commitment_review_enabled,
 )
 from .llm import ContextOverflowError, LLMClient, ModelError
+from .loop_guard import LoopGuard
 from .prompt import build_system_prompt, initial_user_message
 from .tools import (
     ToolError,
@@ -25,11 +26,20 @@ from .tools import (
 from .tool_registry import tool_names
 from .time_policy import TimePolicy
 from .trace import TraceWriter
+from .verification import CompletionGate, EvidenceLedger, GateReport
 from .workspace_guard import WorkspaceGuard
 
 
 class AgentRunError(Exception):
     pass
+
+
+class FinishGateRejected(Exception):
+    """The model's finish payload did not pass the runtime completion gate."""
+
+    def __init__(self, report: GateReport) -> None:
+        self.report = report
+        super().__init__(report.failure_text or "finish 未通过程序验收")
 
 
 def _extract_content(message: dict[str, Any]) -> str:
@@ -138,6 +148,9 @@ class Agent:
         context_policy: ContextPolicy | None = None,
         system_prompt: str | None = None,
         tool_schemas: list[dict[str, Any]] | None = None,
+        completion_gate: CompletionGate | None = None,
+        loop_guard: LoopGuard | None = None,
+        stall_grace_steps: int | None = None,
     ) -> None:
         self.prompt = prompt
         self.llm = llm
@@ -191,12 +204,101 @@ class Agent:
         self._last_plain_answer = ""
         self._nudges = 0
         self._commitment_reviewed = False
+        self.completion_gate = completion_gate or CompletionGate()
+        self.ledger = EvidenceLedger()
+        self.loop_guard = loop_guard or LoopGuard.from_environment()
+        if stall_grace_steps is None:
+            try:
+                stall_grace_steps = int(
+                    os.environ.get("HB_STALL_GRACE_STEPS", "2")
+                )
+            except ValueError:
+                stall_grace_steps = 2
+        self.stall_grace_steps = max(0, min(int(stall_grace_steps), 10))
+        self._stall_grace_warned = False
+        self._stall_grace_remaining = 0
+        self._last_rejected_answer: dict[str, Any] | None = None
 
     def _remaining_to_final(self) -> float:
         return self.final_deadline - self._clock()
 
     def _remaining_to_deadline(self) -> float:
         return self.deadline - self._clock()
+
+    def _remember_plain_answer(self, content: str) -> None:
+        text = content.strip()
+        if not text:
+            return
+        self._last_plain_answer = text
+        self._last_rejected_answer = None
+
+    def _stall_grace_exhausted(self, step: int, stalled: int) -> bool:
+        """Return True when a no-progress state should force finalization.
+
+        The first no-progress threshold opens a warning-and-repair window
+        instead of immediately cutting off tool access.  The guard still
+        bounds the window so an unproductive run cannot grow without limit.
+        """
+        if stalled < self.loop_guard.max_stalled_steps:
+            return False
+        if not self._stall_grace_warned and self.stall_grace_steps > 0:
+            self._stall_grace_warned = True
+            self._stall_grace_remaining = self.stall_grace_steps
+            self.log(
+                f"[step {step}] 连续 {stalled} 步没有产生新的工具结果，"
+                f"进入软收尾缓冲（最多再给 {self.stall_grace_steps} 步整理）"
+            )
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "【程序软收尾缓冲】检测到连续多步工具调用没有产生新的结果。"
+                        f"现在给你最多 {self.stall_grace_steps} 步缓冲："
+                        "不要再重复旧路线；优先利用已有结果生成可重放的 proof，"
+                        "或明确写出 partial/无法验证的缺口后调用 finish。"
+                    ),
+                }
+            )
+            return False
+        if self._stall_grace_remaining > 0:
+            self._stall_grace_remaining -= 1
+            if self._stall_grace_remaining > 0:
+                self.log(
+                    f"[step {step}] 软收尾缓冲继续，"
+                    f"剩余 {self._stall_grace_remaining} 步"
+                )
+                return False
+        self.log(
+            f"[step {step}] 连续 {stalled} 步没有产生新的工具结果，"
+            "停止继续取数"
+        )
+        return True
+
+    @staticmethod
+    def _unverified_fallback_answer(answer: str, report: GateReport) -> str:
+        detail = report.failure_text.strip()
+        if len(detail) > 1600:
+            detail = detail[:1600].rstrip() + "…"
+        candidate = answer.strip()
+        if len(candidate) > 2400:
+            candidate = candidate[:2400].rstrip() + "…"
+        parts = ["本次未能交付经过程序验收的最终答案（partial/未验证）。"]
+        if detail:
+            parts.append(f"最后一次收尾未通过验收：\n{detail}")
+        if candidate:
+            parts.append(
+                "保留的最后候选（未验证，不可当作已证明的精确结论）：\n"
+                + candidate
+            )
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _no_answer_fallback_answer() -> str:
+        return (
+            "任务未能在时间或步数限制内完成收尾，未获得可交付的答案（partial）。"
+            "最后一次 finish 未通过程序验收或没有形成最终回答；"
+            "请查看运行轨迹中的缺口。"
+        )
 
     def _tool_schemas(self) -> list[dict[str, Any]]:
         if self._tool_schemas_override is not None:
@@ -317,6 +419,41 @@ class Agent:
             self.log(f"证据仲裁未产生可用结果，保留原回答: {safe_reason}")
         return answer_text
 
+    def _completion_report(
+        self,
+        answer: str,
+        outputs: list[Any],
+    ) -> GateReport:
+        return self.completion_gate.check(
+            prompt=self.prompt,
+            answer=answer,
+            outputs=outputs,
+            ledger=self.ledger,
+        )
+
+    @staticmethod
+    def _gate_rejection_message(
+        report: GateReport,
+        prefix: str = "finish 未通过程序验收，以下结果尚未成为最终交付",
+    ) -> str:
+        message = f"{prefix}：\n{report.failure_text}"
+        if len(message) > 4000:
+            message = message[:4000].rstrip() + "\n…（验收详情过长，已截断）"
+        return (
+            message
+            + "\n请根据上述原因继续：补齐可独立重放的证据/proof 后重新 finish；"
+            "若确实无法验证，请明确写出 partial 或“无法验证”并说明缺口，"
+            "不要交付未经验证的精确答案或 flag。"
+        )
+
+    @staticmethod
+    def _safe_partial_answer() -> str:
+        return (
+            "最终结论未通过程序验收，因此无法确认其可靠性，"
+            "不能提供未经验证的精确结果（partial）。"
+            "请查看运行轨迹中记录的缺口；需要可重放的证据或改走 partial 收尾。"
+        )
+
     def _finish(
         self,
         args: dict[str, Any],
@@ -333,8 +470,26 @@ class Agent:
             answer_text = str(answer)
         if not isinstance(outputs, list):
             outputs = []
-        if allow_review:
-            answer_text = self._apply_commitment_review(answer_text)
+        report = self._completion_report(answer_text, outputs)
+        if report.active:
+            self.log(f"[验收] {report.summary}")
+        if not report.passed:
+            self._last_rejected_answer = {
+                "answer": answer_text,
+                "outputs": list(outputs),
+                "report": report,
+            }
+            raise FinishGateRejected(report)
+        if allow_review and report.allow_commitment_review:
+            reviewed = self._apply_commitment_review(answer_text)
+            if reviewed != answer_text:
+                reviewed_report = self._completion_report(reviewed, outputs)
+                if reviewed_report.active:
+                    self.log(f"[验收] 仲裁后 {reviewed_report.summary}")
+                if reviewed_report.passed and not reviewed_report.partial:
+                    answer_text = reviewed
+                else:
+                    self.log("证据仲裁改写未通过程序验收，保留原始草稿")
         self._captured = {"answer": answer_text, "outputs": outputs}
         self._captured_by = "finish_tool"
         # Record the assistant's final message and the finish call.
@@ -359,6 +514,27 @@ class Agent:
             return False
         parsed = parse_structured_final(text)
         if parsed is not None:
+            answer = parsed.get("answer", "")
+            outputs = parsed.get("outputs", [])
+            if not isinstance(outputs, list):
+                outputs = []
+        else:
+            answer = text
+            outputs = []
+        report = self._completion_report(str(answer), outputs)
+        if report.active:
+            self.log(f"[step {step}] 强制收尾验收 {report.summary}")
+        if not report.passed:
+            self._last_rejected_answer = {
+                "answer": str(answer),
+                "outputs": list(outputs),
+                "report": report,
+            }
+            self.log(
+                f"[step {step}] 强制收尾内容未通过程序验收: {report.failure_text}"
+            )
+            return False
+        if parsed is not None:
             self._capture_structured(parsed)
             self.log(f"[step {step}] 强制收尾收到结构化最终回答")
         else:
@@ -367,89 +543,178 @@ class Agent:
             self.log(f"[step {step}] 时间预算内使用强制收尾文字回答")
         return True
 
-    def _forced_finish(self, step: int) -> None:
-        """Use the reserved time to make one model call for finalization."""
+    def _forced_finish(self, step: int, *, reason: str = "time") -> None:
+        """Use the reserved time for finalization, with one repair round."""
         if self._captured is not None:
             return
         remaining = self._remaining_to_deadline()
         if remaining <= 1.5:
             self.log(f"[step {step}] 时间预算已用尽，无法再进行模型收尾")
             return
-        self.log(
-            f"[step {step}] 时间预算接近上限（剩余约 {remaining:.0f} 秒），"
-            "停止取数并发送强制收尾指令"
-        )
+        if reason == "loop":
+            self.log(
+                f"[step {step}] 连续多步没有产生新的工具结果，"
+                "停止继续取数并进入强制收尾"
+            )
+            stop_reason = (
+                "程序检测到连续多步工具调用没有产生新信息，已停止继续取数。"
+            )
+        else:
+            self.log(
+                f"[step {step}] 时间预算接近上限（剩余约 {remaining:.0f} 秒），"
+                "停止取数并进入强制收尾"
+            )
+            stop_reason = (
+                f"本题时间预算即将耗尽，现在只剩约 {max(0, int(remaining))} 秒。"
+                "所有检索和执行工具均已停止。"
+            )
         self.messages.append(
             {
                 "role": "user",
                 "content": (
-                    "【程序强制收尾】本题时间预算即将耗尽，"
-                    f"现在只剩约 {max(0, int(remaining))} 秒。"
-                    "所有检索和执行工具均已停止。这是最后一次模型调用："
-                    "必须立即调用 finish(answer, outputs) 提交简洁最终回答。"
+                    "【程序强制收尾】"
+                    + stop_reason
+                    + "现在必须立即调用 finish(answer, outputs) 提交简洁最终回答。"
                     "只能使用已有证据；无法确认的部分请如实简短说明，不要编造。"
+                    "若验收未通过且时间预算仍允许，程序会再给一次修正机会。"
                 ),
             }
         )
-        try:
-            message = self._chat_with_context(
-                timeout=max(1.0, remaining - 1.0),
-                deadline=self.deadline - 0.5,
-                max_attempts=1,
-                step=step,
-                tools=self._finish_only_schemas(),
-            )
-        except ModelError as exc:
-            self.log(f"[step {step}] 强制收尾模型调用失败: {exc}")
-            return
-        content = _extract_content(message)
-        if content.strip():
-            self.trace.assistant(content)
-            self._last_plain_answer = content.strip()
-        tool_calls = message.get("tool_calls")
-        if isinstance(tool_calls, list) and tool_calls:
-            for index, raw_call in enumerate(tool_calls):
-                _, name, call_id, args, parse_error = _normalize_tool_call(
-                    raw_call,
-                    step,
-                    index,
-                )
-                if name == "finish" and parse_error is None:
-                    self._finish(args, allow_review=False)
-                    self.log(f"[step {step}] 时间预算内完成强制收尾")
-                    return
-                if name == "finish":
-                    result = f"finish 参数错误: {parse_error}"
-                    self.trace.tool(
-                        "finish",
-                        _trace_arguments(args, parse_error),
-                        result,
-                    )
-                else:
-                    result = (
-                        "收尾阶段已忽略工具调用；请直接使用已有证据回答并调用 finish。"
-                    )
-                    self.trace.tool(name, args if isinstance(args, dict) else {}, result)
+        for attempt in range(2):
+            if attempt > 0:
+                if self._remaining_to_deadline() <= 2.0:
+                    break
                 self.messages.append(
                     {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": result,
+                        "role": "user",
+                        "content": (
+                            "【程序收尾修复】上一次收尾没有产生可通过验收的回答。"
+                            "请只使用已有证据，立即调用 finish(answer, outputs) "
+                            "提交修正后的回答；如果不能补齐可重放的 proof，"
+                            "请明确写成 partial/未验证并删除未验证的 flag，"
+                            "不要再次输出未经验证的精确结论。"
+                        ),
                     }
                 )
-            self.log(
-                f"[step {step}] 强制收尾时模型仍请求工具，已忽略并尝试使用文字回答"
-            )
-            self._capture_forced_content(step, content)
-            return
-        if content.strip():
-            self._capture_forced_content(step, content)
-        else:
-            self.log(f"[step {step}] 强制收尾未获得可用回答")
+            remaining = self._remaining_to_deadline()
+            if remaining <= 1.5:
+                self.log(f"[step {step}] 收尾阶段时间不足，停止继续尝试")
+                break
+            try:
+                message = self._chat_with_context(
+                    timeout=max(1.0, remaining - 1.0),
+                    deadline=self.deadline - 0.5,
+                    max_attempts=1,
+                    step=step,
+                    tools=self._finish_only_schemas(),
+                )
+            except ModelError as exc:
+                self.log(f"[step {step}] 强制收尾模型调用失败: {exc}")
+                return
+            content = _extract_content(message)
+            if content.strip():
+                self.trace.assistant(content)
+                self._remember_plain_answer(content)
+            tool_calls = message.get("tool_calls")
+            needs_repair = False
+            recorded = False
+            if isinstance(tool_calls, list) and tool_calls:
+                normalized_calls: list[dict[str, Any]] = []
+                parsed_calls: list[tuple[str, str, dict[str, Any], str | None]] = []
+                for index, raw_call in enumerate(tool_calls):
+                    normalized, name, call_id, args, parse_error = (
+                        _normalize_tool_call(raw_call, step, index)
+                    )
+                    normalized_calls.append(normalized)
+                    parsed_calls.append((name, call_id, args, parse_error))
+                self.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": normalized_calls,
+                    }
+                )
+                recorded = True
+                for name, call_id, args, parse_error in parsed_calls:
+                    if name == "finish" and parse_error is None:
+                        try:
+                            self._finish(args, allow_review=False)
+                        except FinishGateRejected as exc:
+                            needs_repair = True
+                            rejection = self._gate_rejection_message(
+                                exc.report,
+                                prefix="finish 未通过程序验收",
+                            )
+                            self.log(
+                                f"[step {step}] 强制收尾的 finish 未通过程序验收: "
+                                f"{exc.report.failure_text}"
+                            )
+                            self.trace.tool(
+                                "finish",
+                                _trace_arguments(args, parse_error),
+                                rejection,
+                            )
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": rejection,
+                                }
+                            )
+                        else:
+                            self.log(f"[step {step}] 强制收尾完成")
+                            return
+                        continue
+                    if name == "finish":
+                        result = f"finish 参数错误: {parse_error}"
+                        self.trace.tool(
+                            "finish",
+                            _trace_arguments(args, parse_error),
+                            result,
+                        )
+                    else:
+                        result = (
+                            "收尾阶段已忽略工具调用；"
+                            "请直接使用已有证据回答并调用 finish。"
+                        )
+                        self.trace.tool(
+                            name,
+                            args if isinstance(args, dict) else {},
+                            result,
+                        )
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": result,
+                        }
+                    )
+                self.log(
+                    f"[step {step}] 强制收尾时模型仍请求工具，"
+                    "已忽略并尝试使用文字回答"
+                )
+            if content.strip():
+                if self._capture_forced_content(step, content):
+                    return
+                needs_repair = True
+            elif not tool_calls:
+                self.log(f"[step {step}] 强制收尾未获得可用回答")
+            if not needs_repair:
+                return
+            if not recorded and content.strip():
+                self.messages.append({"role": "assistant", "content": content})
+            if attempt == 0:
+                self.log(
+                    f"[step {step}] 强制收尾未通过验收，"
+                    "剩余时间允许时进行一次收尾修复"
+                )
+        if self._captured is None:
+            self.log(f"[step {step}] 强制收尾未通过验收，转入 fallback")
 
     def run(self) -> dict[str, Any]:
         self.trace.user(self.prompt)
         allowed_tools = tool_names(self._tool_schemas())
+        loop_stalled = False
         for step in range(1, self.max_steps + 1):
             if self._remaining_to_final() <= 0:
                 self.log(f"[step {step}] 进入收尾预留时间，停止取数")
@@ -472,15 +737,50 @@ class Agent:
             if content:
                 self.trace.assistant(content)
             if content.strip():
-                self._last_plain_answer = content.strip()
+                self._remember_plain_answer(content)
 
             tool_calls = message.get("tool_calls")
             if not isinstance(tool_calls, list) or not tool_calls:
                 parsed = parse_structured_final(content)
                 if parsed is not None:
-                    self._capture_structured(parsed)
-                    self.log(f"[step {step}] 收到结构化最终回答")
-                    break
+                    parsed_answer = str(parsed.get("answer", ""))
+                    parsed_outputs = parsed.get("outputs", [])
+                    if not isinstance(parsed_outputs, list):
+                        parsed_outputs = []
+                    report = self._completion_report(
+                        parsed_answer,
+                        parsed_outputs,
+                    )
+                    if report.active:
+                        self.log(f"[step {step}] 结构化最终回答验收 {report.summary}")
+                    if report.passed:
+                        self._capture_structured(parsed)
+                        self.log(f"[step {step}] 收到结构化最终回答")
+                        break
+                    self.log(
+                        f"[step {step}] 结构化最终回答未通过程序验收: "
+                        f"{report.failure_text}"
+                    )
+                    self.messages.append(
+                        {"role": "assistant", "content": content}
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": self._gate_rejection_message(
+                                report,
+                                prefix=(
+                                    "结构化最终回答未通过程序验收，"
+                                    "该回答尚未成为最终交付"
+                                ),
+                            ),
+                        }
+                    )
+                    stalled = self.loop_guard.note_step([])
+                    if self._stall_grace_exhausted(step, stalled):
+                        loop_stalled = True
+                        break
+                    continue
                 if not content.strip():
                     self.log(f"[step {step}] 模型返回空消息，要求其继续")
                 else:
@@ -507,9 +807,21 @@ class Agent:
                 answer = content.strip() or self._last_plain_answer
                 if not answer:
                     answer = "任务已处理，但模型未返回有效文字回答。"
+                report = self._completion_report(answer, [])
+                if report.active:
+                    self.log(f"[step {step}] 纯文本收尾验收 {report.summary}")
+                if report.passed:
+                    captured_by = "plain_fallback"
+                else:
+                    self.log(
+                        f"[step {step}] 纯文本收尾未通过程序验收: "
+                        f"{report.failure_text}"
+                    )
+                    answer = self._safe_partial_answer()
+                    captured_by = "plain_fallback_blocked"
                 self.trace.assistant(answer)
                 self._captured = {"answer": answer, "outputs": []}
-                self._captured_by = "plain_fallback"
+                self._captured_by = captured_by
                 self.log(
                     f"[step {step}] 模型连续未调用 finish，"
                     "使用最后的文字回答收尾"
@@ -532,11 +844,59 @@ class Agent:
                 }
             )
             executed_calls = 0
+            step_results: list[str] = []
             call_limit = self.context.max_tool_calls_per_step
-            for name, call_id, args, parse_error in parsed_calls:
+            for call_index, (name, call_id, args, parse_error) in enumerate(
+                parsed_calls
+            ):
                 if name == "finish" and parse_error is None:
-                    self._finish(args)
-                    self.log(f"[step {step}] finish 工具已接收最终结果")
+                    try:
+                        self._finish(args)
+                    except FinishGateRejected as exc:
+                        rejection = self._gate_rejection_message(exc.report)
+                        self.log(
+                            f"[step {step}] finish 未通过程序验收: "
+                            f"{exc.report.failure_text}"
+                        )
+                        self.trace.tool(
+                            "finish",
+                            _trace_arguments(args, parse_error),
+                            rejection,
+                        )
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": rejection,
+                            }
+                        )
+                        pending = parsed_calls[call_index + 1 :]
+                        for pname, pcid, pargs, pparse in pending:
+                            pending_result = (
+                                "工具错误: 同批次 finish 未通过程序验收，"
+                                "该调用未执行；请根据验收反馈修正后重新 finish。"
+                            )
+                            self.trace.tool(
+                                pname,
+                                _trace_arguments(pargs, pparse)
+                                if pparse or pname == "finish"
+                                else (pargs if isinstance(pargs, dict) else {}),
+                                pending_result,
+                            )
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": pcid,
+                                    "content": pending_result,
+                                }
+                            )
+                        if pending:
+                            self.log(
+                                f"[step {step}] 已为 {len(pending)} 个未执行调用"
+                                "补齐 tool 结果，保持消息协议完整"
+                            )
+                    else:
+                        self.log(f"[step {step}] finish 工具已接收最终结果")
                     break
                 if executed_calls >= call_limit:
                     result = (
@@ -596,16 +956,38 @@ class Agent:
                     result = f"未知工具: {name}"
                     self.trace.tool(name, args, result)
                 else:
-                    tool_started = self._clock()
-                    try:
-                        result = self.toolbox.execute(name, args)
-                    except ToolError as exc:
-                        result = f"工具错误: {exc}"
-                    except Exception as exc:
-                        result = f"工具执行异常: {type(exc).__name__}: {exc}"
-                    elapsed = self._clock() - tool_started
-                    self.trace.tool(name, args, result)
-                    self.log(f"[step {step}] 工具 {name} 完成（{elapsed:.1f}s）")
+                    blocked = self.loop_guard.check_call(name, args)
+                    if blocked is not None:
+                        result = blocked
+                        self.trace.tool(name, args, result)
+                        self.log(f"[step {step}] 拦截重复工具调用 {name}")
+                    else:
+                        tool_started = self._clock()
+                        succeeded = True
+                        try:
+                            result = self.toolbox.execute(name, args)
+                        except ToolError as exc:
+                            result = f"工具错误: {exc}"
+                            succeeded = False
+                        except Exception as exc:
+                            result = (
+                                f"工具执行异常: {type(exc).__name__}: {exc}"
+                            )
+                            succeeded = False
+                        elapsed = self._clock() - tool_started
+                        self.trace.tool(name, args, result)
+                        self.log(
+                            f"[step {step}] 工具 {name} 完成（{elapsed:.1f}s）"
+                        )
+                        self.ledger.record(
+                            step=step,
+                            call_id=call_id,
+                            tool=name,
+                            arguments=args,
+                            result=result,
+                            ok=succeeded,
+                        )
+                        step_results.append(result)
                 self.messages.append(
                     {
                         "role": "tool",
@@ -624,21 +1006,64 @@ class Agent:
                     self.log(f"[step {step}] 工具 {name} 完成")
             if self._captured is not None:
                 break
+            stalled = self.loop_guard.note_step(step_results)
+            if self._stall_grace_exhausted(step, stalled):
+                loop_stalled = True
+                break
 
         if self._captured is None:
             final_step = max(1, step) if "step" in locals() else 1
             if self._remaining_to_deadline() > 2.0:
-                self._forced_finish(final_step)
-        if self._captured is None:
-            answer = self._last_plain_answer
-            if not answer.strip():
-                answer = (
-                    "任务未能在时间或步数限制内完成收尾，"
-                    "以下是当前工作目录中已生成或修改的文件。"
+                self._forced_finish(
+                    final_step,
+                    reason="loop" if loop_stalled else "time",
                 )
+        if self._captured is None:
+            last_rejected = self._last_rejected_answer
+            if (
+                last_rejected is not None
+                and str(last_rejected.get("answer", "")).strip()
+            ):
+                report = last_rejected["report"]
+                answer = self._unverified_fallback_answer(
+                    str(last_rejected["answer"]),
+                    report,
+                )
+                self.log(
+                    "[fallback] 保留最后未验证候选（partial）；"
+                    f"验收摘要={report.summary}"
+                )
+                failure = report.failure_text.strip()
+                if failure:
+                    self.log(f"[fallback] 验收未通过: {failure[:500]}")
+                captured_by = "fallback_unverified"
+            else:
+                answer = self._last_plain_answer.strip()
+                if answer:
+                    report = self._completion_report(answer, [])
+                    if report.active:
+                        self.log(f"[fallback] 验收 {report.summary}")
+                    if report.passed:
+                        captured_by = "fallback"
+                    else:
+                        failure = report.failure_text.strip()
+                        if failure:
+                            self.log(
+                                f"[fallback] 回退回答未通过程序验收: "
+                                f"{failure[:500]}"
+                            )
+                        answer = self._unverified_fallback_answer(answer, report)
+                        captured_by = "fallback_unverified"
+                else:
+                    answer = self._no_answer_fallback_answer()
+                    self.log(
+                        "[fallback] 未获得可交付回答，返回安全 partial"
+                        "（不视为验收通过）"
+                    )
+                    captured_by = "fallback_no_answer"
             self.trace.assistant(answer)
             self._captured = {"answer": answer, "outputs": []}
-            self._captured_by = "fallback"
+            self._captured_by = captured_by
             self.log("达到时间/步数限制或模型未正常收尾，使用回退结果")
 
         result = build_result(

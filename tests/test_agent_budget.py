@@ -289,6 +289,30 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertIn("任务未能在时间或步数限制内完成收尾", result["answer"])
         self.assertEqual(self.toolbox.calls, [])
 
+    def test_expired_crypto_budget_returns_partial_without_false_gate_pass(
+        self,
+    ) -> None:
+        logs: list[str] = []
+        agent = Agent(
+            prompt="破译密码: 7D58535F4B525841494D494F7B54455246",
+            llm=_FakeLLM(self.clock, []),  # type: ignore[arg-type]
+            trace=self._trace(),
+            toolbox=self.toolbox,  # type: ignore[arg-type]
+            max_steps=10,
+            log=logs.append,
+            time_budget=10,
+            final_reserve=3,
+            clock=self.clock,
+        )
+        self.clock.now = 10.5
+        result = agent.run()
+        self.assertIn("任务未能在时间或步数限制内完成收尾", result["answer"])
+        self.assertIn("partial", result["answer"])
+        self.assertFalse(
+            any("验收 crypto_proof=passed" in line for line in logs)
+        )
+        self.assertTrue(any("未获得可交付回答" in line for line in logs))
+
     def test_time_budget_defaults_can_be_tightened_by_environment(self) -> None:
         with patch.dict(
             os.environ,
@@ -467,6 +491,21 @@ class AgentCommitmentReviewTests(unittest.TestCase):
             "未能确证。现有资料只提到一名大一在校生。",
         )
         self.assertEqual(len(llm.calls), 1)
+
+    def test_stall_grace_steps_can_be_set_by_environment(self) -> None:
+        llm = _FakeLLM(self.clock, [])
+        with patch.dict(os.environ, {"HB_STALL_GRACE_STEPS": "3"}):
+            agent = Agent(
+                prompt="测试软收尾缓冲",
+                llm=llm,  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=self.toolbox,  # type: ignore[arg-type]
+                max_steps=1,
+                time_budget=30,
+                final_reserve=5,
+                clock=self.clock,
+            )
+        self.assertEqual(agent.stall_grace_steps, 3)
 
 
 if __name__ == "__main__":
