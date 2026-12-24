@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .redact import Redactor
+from .workspace_guard import WorkspaceGuard
 
 MAX_ANSWER_BYTES = 1024 * 1024
 MAX_OUTPUTS = 100
@@ -135,6 +136,7 @@ def build_result(
     """Produce the exact object that will live inside <hb_result>."""
     cwd = cwd.resolve()
     trace_path = trace_path.resolve()
+    guard = WorkspaceGuard(cwd, extra_paths=(trace_path,))
     if isinstance(answer, str):
         answer_text = answer
     elif answer is None:
@@ -167,9 +169,7 @@ def build_result(
         if normalized_path is None:
             return False
         absolute, display = normalized_path
-        if absolute == trace_path:
-            return False
-        if absolute.name.startswith("hb_trace_") and absolute.suffix.lower() == ".jsonl":
+        if guard.is_protected(absolute):
             return False
         key = _submission_key(display, absolute)
         if key in seen_keys:

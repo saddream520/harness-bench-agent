@@ -127,6 +127,103 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertEqual(llm.calls[1]["max_attempts"], 1)
         self.assertAlmostEqual(llm.calls[1]["deadline"], 9.5)
         self.assertAlmostEqual(llm.calls[1]["timeout"], 1.9)
+        self.assertEqual(
+            {
+                schema.get("function", {}).get("name")
+                for schema in llm.calls[1]["tools"]
+            },
+            {"finish"},
+        )
+
+    def test_forced_finish_accepts_structured_text_with_ignored_tool_call(
+        self,
+    ) -> None:
+        final_text = json.dumps(
+            {"answer": "结构化收尾", "outputs": []},
+            ensure_ascii=False,
+        )
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("list_dir", {})],
+            },
+            {
+                "role": "assistant",
+                "content": final_text,
+                "tool_calls": [
+                    _tool_call(
+                        "web_search",
+                        {"query": "ignored"},
+                        "call_ignored",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses, advance_on_first=7.1)
+        agent = Agent(
+            prompt="测试强制收尾文字兜底",
+            llm=llm,  # type: ignore[arg-type]
+            trace=self._trace(),
+            toolbox=self.toolbox,  # type: ignore[arg-type]
+            max_steps=10,
+            log=lambda _message: None,
+            time_budget=10,
+            final_reserve=3,
+            clock=self.clock,
+        )
+        result = agent.run()
+        self.assertEqual(result["answer"], "结构化收尾")
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(
+            {
+                schema.get("function", {}).get("name")
+                for schema in llm.calls[1]["tools"]
+            },
+            {"finish"},
+        )
+        self.assertEqual(
+            [name for name, _ in self.toolbox.calls],
+            ["list_dir"],
+        )
+
+    def test_forced_finish_accepts_plain_text_with_ignored_tool_call(self) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("list_dir", {})],
+            },
+            {
+                "role": "assistant",
+                "content": "收尾阶段的纯文字回答",
+                "tool_calls": [
+                    _tool_call(
+                        "web_search",
+                        {"query": "ignored"},
+                        "call_ignored",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses, advance_on_first=7.1)
+        agent = Agent(
+            prompt="测试强制收尾纯文本兜底",
+            llm=llm,  # type: ignore[arg-type]
+            trace=self._trace(),
+            toolbox=self.toolbox,  # type: ignore[arg-type]
+            max_steps=10,
+            log=lambda _message: None,
+            time_budget=10,
+            final_reserve=3,
+            clock=self.clock,
+        )
+        result = agent.run()
+        self.assertEqual(result["answer"], "收尾阶段的纯文字回答")
+        self.assertEqual(
+            [name for name, _ in self.toolbox.calls],
+            ["list_dir"],
+        )
 
     def test_expired_budget_returns_fallback_without_tool_or_llm(self) -> None:
         agent = Agent(

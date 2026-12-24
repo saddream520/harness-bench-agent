@@ -24,6 +24,7 @@ from .tools import (
     snapshot_files,
 )
 from .trace import TraceWriter
+from .workspace_guard import WorkspaceGuard
 
 
 class AgentRunError(Exception):
@@ -199,7 +200,8 @@ class Agent:
             {"role": "system", "content": build_system_prompt(platform_guidance)},
             {"role": "user", "content": initial_content},
         ]
-        self.before = snapshot_files(self.cwd)
+        self._guard = WorkspaceGuard(self.cwd)
+        self.before = snapshot_files(self.cwd, self._guard)
         self._captured: dict[str, Any] | None = None
         self._captured_by: str | None = None
         self._last_plain_answer = ""
@@ -217,6 +219,13 @@ class Agent:
         if callable(getter):
             return getter()
         return TOOL_SCHEMAS
+
+    def _finish_only_schemas(self) -> list[dict[str, Any]]:
+        return [
+            schema
+            for schema in self._tool_schemas()
+            if schema.get("function", {}).get("name") == "finish"
+        ]
 
     def _fit_context(
         self,
@@ -249,6 +258,7 @@ class Agent:
         timeout: float | None = None,
         max_attempts: int = 3,
         step: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         self._fit_context()
         recovery_attempts = 0
@@ -256,7 +266,7 @@ class Agent:
             try:
                 return self.llm.chat(
                     self.messages,
-                    self._tool_schemas(),
+                    self._tool_schemas() if tools is None else tools,
                     timeout=timeout,
                     deadline=deadline,
                     max_attempts=max_attempts if recovery_attempts == 0 else 1,
@@ -283,6 +293,7 @@ class Agent:
             self.before,
             self.cwd,
             self.toolbox.written,
+            self._guard,
         )
 
     def _apply_commitment_review(self, answer_text: str) -> str:
@@ -354,6 +365,20 @@ class Agent:
         }
         self._captured_by = "final_json"
 
+    def _capture_forced_content(self, step: int, content: str) -> bool:
+        text = content.strip()
+        if not text:
+            return False
+        parsed = parse_structured_final(text)
+        if parsed is not None:
+            self._capture_structured(parsed)
+            self.log(f"[step {step}] 强制收尾收到结构化最终回答")
+        else:
+            self._captured = {"answer": text, "outputs": []}
+            self._captured_by = "forced_final_text"
+            self.log(f"[step {step}] 时间预算内使用强制收尾文字回答")
+        return True
+
     def _forced_finish(self, step: int) -> None:
         """Use the reserved time to make one model call for finalization."""
         if self._captured is not None:
@@ -384,6 +409,7 @@ class Agent:
                 deadline=self.deadline - 0.5,
                 max_attempts=1,
                 step=step,
+                tools=self._finish_only_schemas(),
             )
         except ModelError as exc:
             self.log(f"[step {step}] 强制收尾模型调用失败: {exc}")
@@ -426,16 +452,10 @@ class Agent:
             self.log(
                 f"[step {step}] 强制收尾时模型仍请求工具，已忽略并尝试使用文字回答"
             )
+            self._capture_forced_content(step, content)
             return
         if content.strip():
-            parsed = parse_structured_final(content)
-            if parsed is not None:
-                self._capture_structured(parsed)
-                self.log(f"[step {step}] 强制收尾收到结构化最终回答")
-            else:
-                self._captured = {"answer": content.strip(), "outputs": []}
-                self._captured_by = "forced_final_text"
-                self.log(f"[step {step}] 时间预算内使用强制收尾文字回答")
+            self._capture_forced_content(step, content)
         else:
             self.log(f"[step {step}] 强制收尾未获得可用回答")
 

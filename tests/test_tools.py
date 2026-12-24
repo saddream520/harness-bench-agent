@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -96,6 +97,51 @@ class ToolTests(unittest.TestCase):
             )
         with self.assertRaises(ToolError):
             self.toolbox.execute("read_file", {"path": "missing.txt"})
+
+    def test_runner_trace_is_hidden_and_not_auto_output(self) -> None:
+        trace_dir = self.cwd / "题目调用轨迹"
+        trace_dir.mkdir()
+        trace_file = trace_dir / "trace.json"
+        trace_file.write_text("{}", encoding="utf-8")
+
+        before = snapshot_files(self.cwd)
+        self.assertNotIn("题目调用轨迹/trace.json", before)
+        trace_file.write_text('{"changed": true}', encoding="utf-8")
+        self.assertEqual(
+            auto_output_candidates(before, self.cwd, {trace_file}),
+            [],
+        )
+
+        listed = self.toolbox.execute("list_dir", {"path": "."})
+        self.assertNotIn("题目调用轨迹", listed)
+        for name, arguments in (
+            ("read_file", {"path": "题目调用轨迹/trace.json"}),
+            ("write_file", {"path": "题目调用轨迹/new.json", "content": "x"}),
+            ("list_dir", {"path": "题目调用轨迹"}),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(ToolError):
+                    self.toolbox.execute(name, arguments)
+        self.assertFalse((trace_dir / "new.json").exists())
+
+    def test_configured_protected_paths_are_hidden(self) -> None:
+        private = self.cwd / "private"
+        private.mkdir()
+        private_file = private / "secret.txt"
+        private_file.write_text("secret", encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {"HB_PROTECTED_PATHS": "private"},
+            clear=False,
+        ):
+            toolbox = Toolbox(self.cwd)
+            listed = toolbox.execute("list_dir", {"path": "."})
+            self.assertNotIn("private", listed)
+            with self.assertRaises(ToolError):
+                toolbox.execute(
+                    "read_file",
+                    {"path": "private/secret.txt"},
+                )
 
     def test_run_python(self) -> None:
         result = self.toolbox.execute(

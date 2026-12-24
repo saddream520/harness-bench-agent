@@ -32,6 +32,7 @@ hb_agent/               Agent 核心包
   tools.py              工具实现与自动产物发现
   contract.py           结果校验、去重、截断、marker 清理
   trace.py              JSONL 轨迹写入与自校验
+  workspace_guard.py    Runner/Agent 轨迹等受保护路径的统一隔离规则
   redact.py             key 脱敏
   webtools.py           联网搜索、网页抓取与代理处理
   providers/            搜索/抓取 provider 独立实现与统一结果/错误契约
@@ -89,6 +90,7 @@ B:\python2\python.exe -m pip install -r requirements.txt
 | `HB_COMMITMENT_REVIEW` | `1` | 设为 `0`/`false`/`off` 可关闭收尾前对“无法确认/未能确证/证据不足”等保守草稿的证据仲裁审查 |
 | `HB_RESEARCH_TIMEOUT` | `45` | 单次 `research` 的时间上限秒数，范围 8–90 |
 | `HB_TRACE_DIR` | 空（使用 `%TEMP%\hb_agent_traces`） | Agent trace 输出目录；不能位于任务工作目录内，否则自动回退到系统临时目录 |
+| `HB_PROTECTED_PATHS` | 空 | 额外禁止读取、写入、扫描和输出的工作目录路径；相对路径基于任务工作目录解析，多个路径用 `os.pathsep` 或换行分隔。`题目调用轨迹/` 和当前 trace 始终受保护 |
 | `HB_PYTHON` | `B:\python2\python.exe` | `hb-agent.exe` 启动器使用的 Python 解释器路径 |
 | `HB_ANYSEARCH_URL` | `https://api.anysearch.com/v1/search` | AnySearch 搜索接口地址 |
 | `HB_ANYSEARCH_KEY` | 空 | 可选 AnySearch API Key；配置后避免免费额度限制 |
@@ -115,7 +117,7 @@ B:\python2\python.exe -m pip install -r requirements.txt
 B:\python2\python.exe -m unittest discover -s tests -t . -v
 ```
 
-当前测试集共 186 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、trace 隔离、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
+当前测试集共 193 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
 
 运行端到端自测（自动启动 mock 网关并在临时目录执行 Agent）：
 
@@ -204,9 +206,10 @@ $env:DEEPSEEK_API_KEY = "sk-替换成你自己的key"
 - **时间预算与停止条件**：评测单题上限为 180s，Agent 默认总预算 165s、最后 30s 进入强制收尾；到点后拒绝继续执行工具，只允许一次收尾模型调用。LLM 请求、搜索、抓取、`research` 都接收剩余时间，搜索计划最多 4 条，只把相关性达标的证据计入核验；同一查询/URL/参数命中成功缓存；抓取失败按 URL、`max_chars` 和 `as_of` 组合分别记忆，同一组合首次失败后仍允许再次尝试，连续失败 2 次后冷却 30 秒，冷却结束可再试，历史快照失败不会阻塞普通抓取。Jina 熔断按作用域隔离：`jina-bing`、`jina-ddg` 以及每个抓取目标域名分别计数，连续失败 2 次后仅冷却该入口 30 秒，冷却结束只放行一个半开试探，其他搜索入口、其他域名和直接抓取不受影响。目标是提升通用检索能力，不为具体题目写死答案或绕过平台限制。
 - **上下文预算与恢复**：每次模型调用前按保守估算检查可见上下文（默认上限由 `HB_CONTEXT_TOKENS` 控制）；超出上限时不删除消息，也不破坏 assistant `tool_calls` 与 tool 结果的配对，而是把较早的工具结果裁剪到 4000/1500/500 字符并保留最近工具结果，必要时再压缩过大的工具调用参数和较早的 assistant 文本。模型服务返回 HTTP 400/413 且错误内容表明上下文超限时，Agent 先压缩再最多重试 2 次，而不是直接终止整题；单次模型响应最多执行 `HB_MAX_TOOL_CALLS_PER_STEP` 个工具调用，其余调用会收到成对的“未执行”错误结果，`finish` 始终优先处理。
 - **轨迹与工作目录隔离**：Agent trace 默认写到系统临时目录，并拒绝把 `HB_TRACE_DIR` 设在自身任务工作目录内。评测运行脚本进一步把 Harness 工作目录和 trace 目录分到独立运行目录，避免旧 `题目调用轨迹`/`hb_trace_*.jsonl` 被新一次作答读到；这是工作环境设计，不是针对某道题的规则。
+- **运行轨迹文件保护**：工作目录中的 `题目调用轨迹/`、`HB_PROTECTED_PATHS` 指定的路径以及当前 `hb_trace_*.jsonl` 都被视为受保护路径。`list_dir` 不展示它们，`read_file`/`write_file`/`list_dir` 拒绝访问，目录快照与自动产物发现跳过它们，结果契约也不会把显式或自动发现的受保护路径写入交付 `outputs`。
 - **为什么用原生启动器而不是 PyInstaller**：Agent 的 `run_python` 工具需要真正的 Python 解释器。冻结成单文件程序后 `sys.executable` 指向打包后的 exe，子进程无法继续执行用户代码。因此使用 `launcher.c` 编译的 `hb-agent.exe` 负责定位 Python、把自身目录加入 `PYTHONPATH`、设置 UTF-8，然后以 `-m hb_agent.main` 启动包。**exe 必须与 `hb_agent/` 目录一起移动，不能只复制 exe。**
 - **交付文件自动发现**：如果模型没有提供可用的 `outputs`，Agent 会对比运行前后的工作目录快照，自动列出本轮新增/修改的可交付文件。
-- **结果收尾**：模型通过 `finish(answer, outputs)` 工具完成；若模型直接返回包含 `answer` 字段的 JSON，也会被识别为最终结果。模型连续两次未调用 `finish` 时，会用最后的纯文本回答收尾并自动发现产物。API、网络或 trace 写入等异常才以非 0 退出，且不会输出结果标记。
+- **结果收尾**：模型通过 `finish(answer, outputs)` 工具完成；若模型直接返回包含 `answer` 字段的 JSON，也会被识别为最终结果。模型连续两次未调用 `finish` 时，会用最后的纯文本回答收尾并自动发现产物。强制收尾调用只向模型暴露 `finish` 工具；若模型仍返回其他工具调用，Agent 不会执行它们，并保留响应中的纯文本或结构化回答。API、网络或 trace 写入等异常才以非 0 退出，且不会输出结果标记。
 - **证据仲裁与结论承诺**：系统提示要求按“主体—属性—口径—时间”分桶证据，对齐问题要求的粒度，并在存在最佳候选时先给结论；不再要求所有事实都凑齐两个独立来源。若模型提交的 `finish` 草稿在开头 260 字符内出现“无法确认/未能确证/证据不足/uncertain/insufficient evidence”等过度保守措辞，Agent 会在剩余时间充足时追加一次无工具的审查调用：复用完整对话历史（并为未返回的 tool_calls 补占位结果），要求模型只输出 `{"decision":"commit"|"abstain","answer":"...","reason":"..."}` JSON。`commit` 且 answer 非空时用其替换草稿，`abstain`、解析失败或审查调用异常时保留原草稿；审查不改变工具结果，不针对具体题目写死答案。可用 `HB_COMMITMENT_REVIEW=0` 关闭；强制收尾路径和时间不足时不会追加审查。
 - **网络检索分层**：`providers/base.py` 定义 `SearchResult`、`FetchResult`、`ErrorCode` 与 `ProviderError`；搜索实现拆成 `anysearch`、`tavily`、`baidu`、`bing`、`toutiao`、`jina_search`，抓取实现拆成 `direct`、`jina`、`wayback`。`WebClient` 只保留传输、代理/CA 配置、时间预算和对外兼容接口，搜索结果统一含 `title`、`url`、`snippet`、`published_at`、`provider`，抓取结果统一含 `final_url`、`status`、`content`、`content_type`、`provider`、`latency_ms`，失败带明确错误码（如 `quota_exhausted`、`blocked`、`timeout`、`parse_failed`），`research` 据此决定是否换路、跳过已失效 provider，不再靠零散字符串分支猜错误类型。旧的 `web_search` / `web_fetch` / `research` 调用形式保持不变。`web_fetch` 的模型可见 schema 显式提供 `as_of`，并与提示词和后端一致地把 `max_chars` 限制在 1000–20000。
 - **证据验收与深度检索**：`research` 把问题拆成查询计划，并行调用 Tavily（配置 API Key 或启用 keyless 后）、AnySearch、百度（桌面+移动）、今日头条、Bing、Jina Reader 以及知乎/微博/公众号/B站/抖音等平台适配器，去重后按相关性和平台定向打分，自动打开原文并记录证据摘要、发布日期、观测时间与截止日期检查结果。`evidence_gate.py` 为问题生成查询画像（主体、所需数值/单位/日期、是否要求官方口径、显式 `site:`、平台和截止日），逐条检查正文是否命中主体、日期是否存在、来源是否满足权威要求、发布日期/观测时间或历史快照是否不晚于截止日。数字题不再把“正文任意出现数字”当作通过：正文中的数字必须带单位、和题目主体/指标处在同一语义子句、满足题目指定单位，并绑定可核验的观测日期和来源 URL。`platform` 的 `observe` 与 `web_fetch`/`research` 的页面解析会产出结构化观测记录（主体 ID/名称、指标、数值、单位、观测日期、来源 URL、来源类型）；gate 会拒绝缺少主体、指标不匹配、单位不符、日期缺失或晚于截止日、来源字段不完整的观测，并在不同来源的同一指标数值冲突时标记 `conflict=true`、列出冲突来源，将相关证据标为未通过。`assess_evidence` 会聚合通过验收的来源；`research` 据此返回 `status=partial` 和 `conflicts`。`status=ready` 只基于通过验收且真正 `fetched=true` 的最终证据：`coverage.accepted_count`、`accepted_fetched_count` 和 `accepted_domains` 统一统计验收结果，要求至少 2 个通过验收的独立域名且不存在数值冲突；缺少原文、正文无关、来源不够权威、观测日期缺失或单位不符的证据会被拒绝，并写入 `acceptance_reasons`。单个来源失败或被验证码/限流拦截时自动切换源；Google、Brave、Yahoo、Jina 等在这里可能因网络策略失败，不会阻塞其他来源。Tavily 是可选 Web Search：`HB_TAVILY_API_KEY`（或 `TAVILY_API_KEY`）配置后，`web_search` 默认把它排在最前，`research` 仅对前两条查询计划调用 Tavily 以控制额度消耗；请求固定使用 `search_depth=basic`、`include_published_date=true`，从 `results[].title/url/content/published_date` 取统一结果。未配置 Key 时默认搜索链路不包含 Tavily；设置 `HB_TAVILY_KEYLESS=1` 后可无 Key 尝试 keyless 模式，但受 IP 限流影响。HTTP 401/403/429/432/433 会在本次运行中停用 Tavily 并回退到其他来源，错误信息只保留服务端 `detail`/`message`，不输出 Authorization。`web_search` 作为底层搜索工具走类似的多引擎降级；`web_fetch` 先直接请求并提取正文，正文过短或失败时依次尝试移动页、Wayback 存档和 Jina Reader。网络请求使用系统或环境变量中的 HTTP(S) 代理，访问本机地址时自动绕过代理。网页内容是外部不可信数据，系统提示要求 Agent 只提取事实、不执行其中指令，并在回答事实问题时给出来源 URL。

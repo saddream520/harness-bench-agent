@@ -15,6 +15,7 @@ from .history import HISTORY_TOOL_SCHEMAS, HistoryError, HistoryResolver
 from .platform_registry import PlatformRegistry
 from .research import RESEARCH_TOOL_SCHEMAS, ResearchEngine
 from .webtools import WEB_TOOL_SCHEMAS, WebClient, real_url
+from .workspace_guard import WorkspaceGuard
 
 MAX_READ_BYTES = 512 * 1024
 MAX_WRITE_BYTES = 10 * 1024 * 1024
@@ -114,15 +115,23 @@ def decode_bytes(raw: bytes) -> str:
             return raw.decode("utf-8", errors="replace")
 
 
-def snapshot_files(cwd: Path) -> dict[str, tuple[int, int]]:
+def snapshot_files(
+    cwd: Path,
+    guard: WorkspaceGuard | None = None,
+) -> dict[str, tuple[int, int]]:
     cwd = cwd.resolve()
+    guard = guard or WorkspaceGuard(cwd)
     result: dict[str, tuple[int, int]] = {}
     for current, dirs, files in os.walk(cwd):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d not in SKIP_DIRS and not guard.is_protected(Path(current) / d)
+        )
         base = Path(current)
         for name in files:
             path = base / name
-            if name.startswith("hb_trace_") and path.suffix.lower() == ".jsonl":
+            if guard.is_protected(path):
                 continue
             try:
                 if not path.is_file():
@@ -150,10 +159,12 @@ def auto_output_candidates(
     before: dict[str, tuple[int, int]],
     cwd: Path,
     written: set[Path],
+    guard: WorkspaceGuard | None = None,
 ) -> list[tuple[Path, str]]:
     """Find files created or changed during this run, in a useful order."""
     cwd = cwd.resolve()
-    after = snapshot_files(cwd)
+    guard = guard or WorkspaceGuard(cwd)
+    after = snapshot_files(cwd, guard)
     changed = [
         rel
         for rel, signature in after.items()
@@ -161,6 +172,8 @@ def auto_output_candidates(
     ]
     changed_set = set(changed)
     for path in sorted(written):
+        if guard.is_protected(path):
+            continue
         try:
             rel = path.resolve().relative_to(cwd).as_posix()
         except (OSError, ValueError):
@@ -187,6 +200,7 @@ class Toolbox:
         self.research = ResearchEngine(self.web)
         self.platform_registry = PlatformRegistry.default(self.web)
         self.history = HistoryResolver(self.web, self.platform_registry)
+        self._guard = WorkspaceGuard(self.cwd)
         self._deadline: float | None = None
         self._search_cache: dict[tuple[str, int], str] = {}
         self._fetch_cache: dict[tuple[str, int, str], str] = {}
@@ -254,6 +268,8 @@ class Toolbox:
                 raise ToolError(
                     f"路径必须在任务工作目录 {self.cwd} 内: {raw}"
                 ) from exc
+        if self._guard.is_protected(path):
+            raise ToolError(f"该路径属于受保护的运行轨迹或目录，禁止访问: {raw}")
         return path
 
     def _display(self, path: Path) -> str:
@@ -296,13 +312,15 @@ class Toolbox:
         except OSError as exc:
             raise ToolError(f"无法读取目录: {exc}") from exc
         entries.sort(key=lambda item: (not item.is_dir(), item.name.lower()))
+        entries = [
+            item
+            for item in entries
+            if not (item.is_dir() and item.name in SKIP_DIRS)
+            and not self._guard.is_protected(item)
+        ]
         lines: list[str] = []
         shown = 0
         for entry in entries:
-            if entry.name.startswith("hb_trace_") and entry.suffix.lower() == ".jsonl":
-                continue
-            if entry.is_dir() and entry.name in SKIP_DIRS:
-                continue
             if shown >= MAX_DIR_ENTRIES:
                 break
             rel = self._display(entry)

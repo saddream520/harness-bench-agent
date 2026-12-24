@@ -124,6 +124,26 @@ class ContractTests(unittest.TestCase):
         )
         self.assertEqual(result["outputs"], [])
 
+    def test_runner_trace_path_is_never_an_output(self) -> None:
+        trace_dir = self.cwd / "题目调用轨迹"
+        trace_dir.mkdir()
+        runner_trace = trace_dir / "trace.json"
+        runner_trace.write_text('{"seq": 1}', encoding="utf-8")
+        result = build_result(
+            answer="ok",
+            outputs=[
+                {
+                    "path": "题目调用轨迹/trace.json",
+                    "content": "runner trace",
+                }
+            ],
+            cwd=self.cwd,
+            trace_path=self.trace,
+            redactor=self.redactor,
+            auto_candidates=[(runner_trace, "自动发现")],
+        )
+        self.assertEqual(result["outputs"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
