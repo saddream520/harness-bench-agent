@@ -306,6 +306,26 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertEqual(agent.final_reserve, 20.0)
         self.assertEqual(agent.final_deadline, 70.0)
 
+    def test_general_profile_defaults_to_900_seconds_and_60_reserve(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            for name in ("HB_TIME_BUDGET", "HB_FINAL_RESERVE"):
+                os.environ.pop(name, None)
+            os.environ["HB_TIME_PROFILE"] = "general"
+            agent = Agent(
+                prompt="测试通用 profile",
+                llm=_FakeLLM(self.clock, []),  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=self.toolbox,  # type: ignore[arg-type]
+                max_steps=1,
+                clock=self.clock,
+            )
+        self.assertEqual(agent.time_profile, "general")
+        self.assertEqual(agent.time_policy.profile, "general")
+        self.assertEqual(agent.time_budget, 900.0)
+        self.assertEqual(agent.final_reserve, 60.0)
+        self.assertEqual(agent.deadline, 900.0)
+        self.assertEqual(agent.final_deadline, 840.0)
+
 
 class AgentCommitmentReviewTests(unittest.TestCase):
     def setUp(self) -> None:

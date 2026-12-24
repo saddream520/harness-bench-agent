@@ -183,6 +183,37 @@ class ToolTests(unittest.TestCase):
         self.assertIn("done", result)
         self.assertEqual((self.cwd / "made.txt").read_text("utf-8"), "来自 Python")
 
+    def test_local_compute_timeout_uses_remaining_budget(self) -> None:
+        with mock.patch("hb_agent.tools.time.monotonic", return_value=100.0):
+            self.toolbox.set_deadline(250.0)
+            with mock.patch.object(
+                self.toolbox,
+                "_run_process",
+                return_value="ok",
+            ) as runner:
+                self.toolbox.execute(
+                    "run_python",
+                    {"code": "print(1)", "timeout": 600},
+                )
+                self.assertEqual(runner.call_args.kwargs["timeout"], 150)
+                self.toolbox.execute(
+                    "run_shell",
+                    {"command": "echo ok"},
+                )
+                self.assertEqual(runner.call_args.kwargs["timeout"], 15)
+
+            self.toolbox.set_deadline(None)
+            with mock.patch.object(
+                self.toolbox,
+                "_run_process",
+                return_value="ok",
+            ) as runner:
+                self.toolbox.execute(
+                    "run_python",
+                    {"code": "print(1)", "timeout": 600},
+                )
+                self.assertEqual(runner.call_args.kwargs["timeout"], 600)
+
     def test_snapshot_and_changed_files(self) -> None:
         before = snapshot_files(self.cwd)
         (self.cwd / "result.csv").write_text("a,b\n1,2\n", encoding="utf-8")

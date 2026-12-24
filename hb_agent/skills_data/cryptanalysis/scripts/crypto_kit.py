@@ -11,7 +11,7 @@ import math
 import re
 import string
 import urllib.parse
-from collections import Counter
+from collections import Counter, deque
 
 
 ENGLISH_FREQ = {
@@ -556,6 +556,751 @@ def decode_candidates(text: str, top: int = 24) -> list[dict[str, object]]:
         add("url", urllib.parse.unquote(value))
     candidates.sort(key=lambda item: -float(item["score"]))
     return candidates[: max(1, top)]
+
+
+_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{0,31})"
+    r"\{[^{}\r\n]{1,200}\}(?![A-Za-z0-9_])"
+)
+_PREFIX_HINT_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{0,31})\{")
+_MORSE_ELIGIBLE_RE = re.compile(r"[.\-/| \t\r\n{}_]+")
+_ENCODING_HINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "base64url",
+        re.compile(
+            r"(?<![A-Za-z0-9_])base\s*64[-_ ]?url(?:safe)?(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "base64",
+        re.compile(
+            r"(?<![A-Za-z0-9_])base\s*64(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "base32",
+        re.compile(
+            r"(?<![A-Za-z0-9_])base\s*32(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "base85",
+        re.compile(
+            r"(?<![A-Za-z0-9_])base\s*85(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "hex",
+        re.compile(r"(?<![A-Za-z0-9_])hex(?![A-Za-z0-9_])|十六进制", re.IGNORECASE),
+    ),
+    (
+        "url",
+        re.compile(
+            r"(?<![A-Za-z0-9_])url(?:\s*(?:编码|encode(?:d|ing)?))?(?![A-Za-z0-9_])"
+            r"|百分号编码",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "morse",
+        re.compile(
+            r"(?<![A-Za-z0-9_])morse(?![A-Za-z0-9_])|摩斯(?:电码)?|摩尔斯",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "reverse",
+        re.compile(
+            r"(?<![A-Za-z0-9_])reverse[d]?(?![A-Za-z0-9_])|反转|倒序|镜像",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "caesar",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:caesar|rot(?:\s*-?\d+)?)(?![A-Za-z0-9_])|凯撒",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vigenere",
+        re.compile(
+            r"(?<![A-Za-z0-9_])vigen[eè]re(?![A-Za-z0-9_])|维吉尼亚|维尼吉亚",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "xor",
+        re.compile(
+            r"(?<![A-Za-z0-9_])xor(?![A-Za-z0-9_])|异或",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "atbash",
+        re.compile(
+            r"(?<![A-Za-z0-9_])atbash(?![A-Za-z0-9_])|埃特巴什",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "rail_fence",
+        re.compile(
+            r"(?<![A-Za-z0-9_])rail\s*fence(?![A-Za-z0-9_])|栅栏",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_LAYER_HINT_RE = re.compile(
+    r"(?:一共|总共|共|经过|嵌套|套了|用了|使用了|编码了|编码)?\s*"
+    r"([1-9]|[12]\d|[一二两三四五六七八九十])\s*(?:层|轮)(?:编码)?",
+    re.IGNORECASE,
+)
+_LAYER_HINT_EN_RE = re.compile(
+    r"(?<!\d)([1-9]\d?)\s+(?:layers?|rounds?)(?:\s+of)?(?:\s+encoding)?",
+    re.IGNORECASE,
+)
+_KNOWN_PLAINTEXT_RE = re.compile(
+    r"(?:已知明文(?:前缀)?|known\s+plaintext(?:\s+prefix)?)\s*"
+    r"(?:是|为|[:：=]|is)?\s*[`\"'“”]?([A-Za-z0-9_{}\-]{2,64})",
+    re.IGNORECASE,
+)
+_KEY_HINT_PATTERNS = (
+    re.compile(
+        r"(?:key|keyword|密钥|秘钥)\s*(?:is|为|是|[:：=])\s*"
+        r"[`\"'“”]?([A-Za-z0-9_{}\-]{1,64})",
+        re.IGNORECASE,
+    ),
+)
+_SHIFT_HINT_PATTERNS = (
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:rot|caesar)\s*[-=:]?\s*(\d{1,2})(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:凯撒|位移|偏移|shift)\s*(?:为|是|[:：=])?\s*(\d{1,2})",
+        re.IGNORECASE,
+    ),
+)
+_CHINESE_NUMERALS = {
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+_RECURSIVE_OPS = ("hex", "base64", "base64url", "base32", "url", "morse")
+
+
+def _printable_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    printable = sum(1 for char in text if char.isprintable() or char in "\r\n\t")
+    return printable / len(text)
+
+
+def _compact_text(text: str) -> str:
+    return "".join(text.split())
+
+
+def _hex_eligible(text: str) -> bool:
+    compact = _compact_text(text)
+    return (
+        bool(compact)
+        and len(compact) % 2 == 0
+        and re.fullmatch(r"[0-9a-fA-F]+", compact) is not None
+    )
+
+
+def _base64_eligible(text: str, *, urlsafe: bool = False) -> bool:
+    compact = _compact_text(text)
+    if len(compact) < 4 or len(compact) % 4 == 1:
+        return False
+    core = compact.rstrip("=")
+    if not core or len(compact) - len(core) > 2 or "=" in core:
+        return False
+    alphabet = "A-Za-z0-9_-" if urlsafe else "A-Za-z0-9+/"
+    return re.fullmatch(f"[{alphabet}]+", core) is not None
+
+
+def _base32_eligible(text: str) -> bool:
+    compact = _compact_text(text).upper()
+    core = compact.rstrip("=")
+    if not core or "=" in core or len(compact) - len(core) > 6:
+        return False
+    return re.fullmatch(r"[A-Z2-7]+", core) is not None
+
+
+def _url_eligible(text: str) -> bool:
+    return re.search(r"%[0-9A-Fa-f]{2}", text) is not None
+
+
+def _morse_eligible(text: str) -> bool:
+    value = text.strip()
+    if not value or "." not in value and "-" not in value:
+        return False
+    if _MORSE_ELIGIBLE_RE.fullmatch(value) is None:
+        return False
+    tokens = [token for token in re.split(r"[/|\s]+", value) if token]
+    return len(tokens) >= 2
+
+
+def morse_decode_tolerant(code: str) -> str | None:
+    """Decode Morse while preserving literal ``{`` / ``}`` / ``_`` tokens."""
+    value = code.strip()
+    if not _morse_eligible(value):
+        return None
+    output: list[str] = []
+    for part_index, part in enumerate(value.replace("|", "/").split("/")):
+        if part_index:
+            output.append(" ")
+        for token in part.split():
+            if token in MORSE_INV:
+                output.append(MORSE_INV[token])
+            elif token in "{}_":
+                output.append(token)
+            else:
+                return None
+    decoded = "".join(output)
+    return decoded if any(char.isalnum() for char in decoded) else None
+
+
+def _decode_operation(text: str, operation: str) -> str | None:
+    value = text.strip()
+    if not value:
+        return None
+    if operation == "reverse":
+        return value[::-1] if len(value) > 1 else None
+    if operation == "hex":
+        if not _hex_eligible(value):
+            return None
+        try:
+            return _text_from_bytes(bytes.fromhex(_compact_text(value)))
+        except ValueError:
+            return None
+    if operation in {"base64", "base64url"}:
+        if not _base64_eligible(value, urlsafe=operation == "base64url"):
+            return None
+        compact = _compact_text(value)
+        padded = compact + "=" * (-len(compact) % 4)
+        try:
+            if operation == "base64":
+                raw = base64.b64decode(padded, validate=True)
+            else:
+                raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        return _text_from_bytes(raw)
+    if operation == "base32":
+        if not _base32_eligible(value):
+            return None
+        core = _compact_text(value).upper().rstrip("=")
+        try:
+            raw = base64.b32decode(core + "=" * (-len(core) % 8))
+        except (binascii.Error, ValueError):
+            return None
+        return _text_from_bytes(raw)
+    if operation == "base85":
+        try:
+            raw = base64.b85decode(_compact_text(value).encode("ascii"))
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            return None
+        return _text_from_bytes(raw)
+    if operation == "url":
+        if not _url_eligible(value):
+            return None
+        decoded = urllib.parse.unquote(value)
+        return decoded if decoded and decoded != value else None
+    if operation == "morse":
+        return morse_decode_tolerant(value)
+    return None
+
+
+def _decode_once(text: str) -> list[tuple[str, str]]:
+    decoded: list[tuple[str, str]] = []
+    seen = {text}
+    for operation in (*_RECURSIVE_OPS, "reverse"):
+        value = _decode_operation(text, operation)
+        if value is None or value in seen:
+            continue
+        seen.add(value)
+        decoded.append((operation, value))
+    return decoded
+
+
+def _unique_strings(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    output: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            output.append(value)
+    return output
+
+
+def _normalise_prefixes(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    return [str(item) for item in value if str(item)]
+
+
+def flag_prefix(text: str) -> str | None:
+    """Return a flag-like prefix such as ``FLAG{`` if present."""
+    match = _FLAG_RE.search(text)
+    return match.group(1) + "{" if match else None
+
+
+def is_flag_like(text: str) -> bool:
+    return _FLAG_RE.search(text) is not None
+
+
+def _decode_probe(text: str, operation: str) -> dict[str, object]:
+    eligible = {
+        "hex": _hex_eligible(text),
+        "base64": _base64_eligible(text),
+        "base64url": _base64_eligible(text, urlsafe=True),
+        "base32": _base32_eligible(text),
+        "url": _url_eligible(text),
+        "morse": _morse_eligible(text),
+    }[operation]
+    decoded = _decode_operation(text, operation) if eligible else None
+    return {
+        "eligible": bool(eligible),
+        "decodes": decoded is not None,
+        "preview": (decoded or "")[:120],
+    }
+
+
+def fingerprint_text(text: str) -> dict[str, object]:
+    """Report cheap encoding fingerprints; never treat a score as proof."""
+    if not isinstance(text, str):
+        raise TypeError("text 必须是字符串")
+    value = text.strip()
+    base64_probe = _decode_probe(value, "base64")
+    base64url_probe = _decode_probe(value, "base64url")
+    probes: dict[str, object] = {
+        "hex": _decode_probe(value, "hex"),
+        "base64": base64_probe,
+        "base64url": base64url_probe,
+        "base32": _decode_probe(value, "base32"),
+        "url": _decode_probe(value, "url"),
+        "morse": _decode_probe(value, "morse"),
+    }
+    forward_score = score_text(value) if value else 0.0
+    reversed_value = value[::-1]
+    reverse_score = score_text(reversed_value) if reversed_value else 0.0
+    reverse_flag = is_flag_like(reversed_value)
+    reverse = {
+        "preview": reversed_value[:120],
+        "score": reverse_score,
+        "gain": round(reverse_score - forward_score, 4),
+        "flag_like": reverse_flag,
+    }
+    likely = [
+        operation
+        for operation in ("hex", "base64", "base64url", "base32", "url", "morse")
+        if bool(probes[operation]["decodes"])  # type: ignore[index]
+    ]
+    if reversed_value and (reverse_flag or reverse_score > forward_score + 0.5):
+        likely.append("reverse")
+    return {
+        "length": len(value),
+        "printable_ratio": round(_printable_ratio(value), 4),
+        "charset": {
+            "ascii_only": value.isascii(),
+            "has_letters": any(char.isalpha() for char in value),
+            "has_digits": any(char.isdigit() for char in value),
+            "has_symbols": any(
+                not char.isalnum() and not char.isspace() for char in value
+            ),
+            "whitespace_count": sum(char.isspace() for char in value),
+        },
+        "flag_like": is_flag_like(value),
+        "flag_prefix": flag_prefix(value),
+        "hex": probes["hex"],
+        "base64": base64_probe,
+        "base64url": base64url_probe,
+        "base32": probes["base32"],
+        "url": probes["url"],
+        "morse": probes["morse"],
+        "reverse": reverse,
+        "likely_encodings": likely,
+    }
+
+
+def _extract_known_prefixes(prompt: str) -> list[str]:
+    return _unique_strings(
+        [match.group(1) + "{" for match in _PREFIX_HINT_RE.finditer(prompt)]
+    )
+
+
+def _extract_known_plaintexts(prompt: str) -> list[str]:
+    found = [match.group(1) for match in _KNOWN_PLAINTEXT_RE.finditer(prompt)]
+    return _unique_strings(found)
+
+
+def _extract_key_clues(prompt: str) -> list[str]:
+    found: list[str] = []
+    for pattern in _KEY_HINT_PATTERNS:
+        found.extend(match.group(1) for match in pattern.finditer(prompt))
+    return _unique_strings(found)
+
+
+def _extract_shift_clues(prompt: str) -> list[int]:
+    found: list[int] = []
+    for pattern in _SHIFT_HINT_PATTERNS:
+        for match in pattern.finditer(prompt):
+            value = int(match.group(1))
+            if value not in found:
+                found.append(value)
+    return found
+
+
+def _extract_layer_count(prompt: str) -> int | None:
+    for match in _LAYER_HINT_RE.finditer(prompt):
+        if prompt[: match.start()].rstrip().endswith("第"):
+            continue
+        token = match.group(1)
+        return _CHINESE_NUMERALS.get(token, int(token) if token.isdigit() else None)
+    for match in _LAYER_HINT_EN_RE.finditer(prompt):
+        return int(match.group(1))
+    return None
+
+
+def extract_clues(prompt: str = "", ciphertext: str = "") -> dict[str, object]:
+    """Build a structured clue record to print before attempting a solve."""
+    source = prompt or ""
+    encoded = ciphertext or ""
+    fingerprints = fingerprint_text(encoded)
+    explicit = [
+        name
+        for name, pattern in _ENCODING_HINT_PATTERNS
+        if pattern.search(source)
+    ]
+    return {
+        "explicit_encodings": explicit,
+        "layer_count_hint": _extract_layer_count(source),
+        "known_prefixes": _extract_known_prefixes(source),
+        "known_plaintexts": _extract_known_plaintexts(source),
+        "key_clues": _extract_key_clues(source),
+        "shift_clues": _extract_shift_clues(source),
+        "fingerprints": fingerprints,
+        "likely_encodings": fingerprints["likely_encodings"],
+    }
+
+
+def recursive_decode(
+    text: str,
+    *,
+    max_depth: int = 6,
+    top: int = 20,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    max_states: int = 256,
+) -> list[dict[str, object]]:
+    """Bounded recursive decoding over evidenced encoding shapes.
+
+    It explores only shape-eligible layers (hex, base64/base64url, base32,
+    url, tolerant Morse, reverse), deduplicates decoded states, and ranks by
+    known-prefix/flag hits and a text-likeness heuristic. It never proves a
+    plaintext; pass the useful candidate and chain to ``verify_candidate``.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text 必须是字符串")
+    initial = text.strip()
+    if not initial:
+        return []
+    depth_limit = max(0, min(int(max_depth), 12))
+    state_limit = max(1, min(int(max_states), 2000))
+    top_limit = max(1, min(int(top), 100))
+    prefixes = _normalise_prefixes(known_prefixes)
+    seen = {initial}
+    queue: deque[tuple[str, list[str]]] = deque([(initial, [])])
+    states: list[tuple[str, list[str]]] = [(initial, [])]
+    while queue and len(states) < state_limit:
+        current, chain = queue.popleft()
+        if len(chain) >= depth_limit:
+            continue
+        for operation, decoded in _decode_once(current):
+            if decoded in seen:
+                continue
+            seen.add(decoded)
+            next_chain = chain + [operation]
+            states.append((decoded, next_chain))
+            queue.append((decoded, next_chain))
+            if len(states) >= state_limit:
+                break
+    candidates: list[dict[str, object]] = []
+    for value, chain in states:
+        prefix_match = (
+            any(value.startswith(prefix) for prefix in prefixes)
+            if prefixes
+            else None
+        )
+        candidates.append(
+            {
+                "text": value,
+                "score": score_text(value),
+                "chain": chain,
+                "depth": len(chain),
+                "flag_like": is_flag_like(value),
+                "known_prefix_match": prefix_match,
+            }
+        )
+    candidates.sort(
+        key=lambda item: (
+            -int(item["known_prefix_match"] is True),
+            -int(bool(item["flag_like"])),
+            -float(item["score"]),
+            int(item["depth"]),
+            str(item["text"]),
+        )
+    )
+    return candidates[:top_limit]
+
+
+def verify_candidate(
+    original: str,
+    candidate: str,
+    chain: list[str] | None = None,
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, object]:
+    """Replay a decode chain and check explicit format/prefix constraints.
+
+    ``chain_matches`` is mechanical proof that the chain transforms the input
+    into the candidate. ``verified`` additionally requires a supplied known
+    prefix/plaintext or a flag-like shape; a heuristic score is never enough.
+    """
+    current: str | None = original.strip()
+    operations = list(chain or [])
+    chain_ok = current is not None
+    for operation in operations:
+        if not chain_ok or not isinstance(operation, str):
+            chain_ok = False
+            break
+        assert current is not None
+        current = _decode_operation(current, operation)
+        chain_ok = current is not None
+    recomputed = current if chain_ok else None
+    chain_matches = chain_ok and recomputed == candidate
+    prefixes = _normalise_prefixes(known_prefixes)
+    plaintexts = _normalise_prefixes(known_plaintexts)
+    prefix_match = (
+        any(candidate.startswith(prefix) for prefix in prefixes)
+        if prefixes
+        else None
+    )
+    plaintext_match = (
+        any(candidate.startswith(plaintext) for plaintext in plaintexts)
+        if plaintexts
+        else None
+    )
+    flag_like = is_flag_like(candidate)
+    constraints = [
+        value
+        for value in (prefix_match, plaintext_match)
+        if value is not None
+    ]
+    constraint_ok = all(constraints) if constraints else flag_like
+    verified = bool(chain_matches and constraint_ok)
+    if not chain_matches:
+        reason = "解码链重放结果与候选不一致"
+    elif constraints and not constraint_ok:
+        reason = "候选不满足已知前缀/明文约束"
+    elif not constraints and not flag_like:
+        reason = "缺少已知格式/前缀约束，且候选非 flag 形态"
+    else:
+        reason = "解码链与约束一致"
+    return {
+        "chain_matches": bool(chain_matches),
+        "chain": operations,
+        "recomputed": recomputed,
+        "candidate": candidate,
+        "known_prefix_match": prefix_match,
+        "known_plaintext_match": plaintext_match,
+        "flag_like": flag_like,
+        "verified": verified,
+        "reason": reason,
+        "score": score_text(candidate),
+    }
+
+
+def _letters_only(text: str) -> str:
+    return "".join(
+        char for char in text if char.isalpha() and char.isascii()
+    )
+
+
+def known_prefix_shift(
+    text: str,
+    known_prefix: str,
+    top: int = 5,
+) -> list[dict[str, object]]:
+    """Derive Caesar shifts from a known plaintext prefix (ASCII letters)."""
+    cipher_letters = _letters_only(text)
+    plain_letters = _letters_only(known_prefix)
+    limit = min(len(cipher_letters), len(plain_letters))
+    if limit < 2:
+        return []
+    shifts = Counter(
+        (ord(cipher_letters[index]) - ord(plain_letters[index])) % 26
+        for index in range(limit)
+    )
+    candidates: list[dict[str, object]] = []
+    for shift, pairs_matched in shifts.most_common(max(1, min(int(top), 26))):
+        candidate = rot(text, -shift)
+        match = candidate.startswith(known_prefix)
+        reencrypts = rot(candidate, shift) == text
+        candidates.append(
+            {
+                "method": "caesar",
+                "shift": shift,
+                "text": candidate,
+                "score": score_text(candidate),
+                "pairs_matched": pairs_matched,
+                "pairs_total": limit,
+                "consistency": round(pairs_matched / limit, 4),
+                "known_prefix_match": bool(match),
+                "reencrypts": bool(reencrypts),
+                "verified": bool(match and reencrypts),
+            }
+        )
+    candidates.sort(
+        key=lambda item: (
+            -int(bool(item["verified"])),
+            -float(item["consistency"]),
+            -float(item["score"]),
+            int(item["shift"]),
+        )
+    )
+    return candidates
+
+
+def vigenere_known_prefix(
+    text: str,
+    known_prefix: str,
+    *,
+    max_key_length: int = 20,
+    top: int = 5,
+) -> list[dict[str, object]]:
+    """Use a known prefix to constrain Vigenère columns, then complete by score."""
+    cipher_letters = _letters_only(text)
+    plain_letters = _letters_only(known_prefix)
+    if not cipher_letters or not plain_letters:
+        return []
+    cipher_indices = [ord(char.lower()) - ord("a") for char in cipher_letters]
+    plain_indices = [ord(char.lower()) - ord("a") for char in plain_letters]
+    limit = max(1, min(int(max_key_length), len(cipher_letters), 40))
+    candidates: list[dict[str, object]] = []
+    for key_length in range(1, limit + 1):
+        fixed: dict[int, int] = {}
+        consistent = True
+        for position, plain_index in enumerate(plain_indices):
+            if position >= len(cipher_indices):
+                break
+            shift = (cipher_indices[position] - plain_index) % 26
+            key_position = position % key_length
+            if key_position in fixed and fixed[key_position] != shift:
+                consistent = False
+                break
+            fixed[key_position] = shift
+        if not consistent:
+            continue
+        key_shifts: list[int] = []
+        for key_position in range(key_length):
+            if key_position in fixed:
+                key_shifts.append(fixed[key_position])
+                continue
+            column_cipher = "".join(
+                chr(ord("a") + cipher_indices[position])
+                for position in range(key_position, len(cipher_indices), key_length)
+            )
+            best_shift = 0
+            best_score = float("-inf")
+            for shift in range(26):
+                score = _vigenere_break_score(rot(column_cipher, -shift))
+                if score > best_score:
+                    best_score = score
+                    best_shift = shift
+            key_shifts.append(best_shift)
+        key = "".join(chr(ord("a") + shift) for shift in key_shifts)
+        candidate = vigenere(text, key, decode=True)
+        match = candidate.startswith(known_prefix)
+        reencrypts = vigenere(candidate, key, decode=False) == text
+        candidates.append(
+            {
+                "method": "vigenere",
+                "key": key,
+                "key_length": key_length,
+                "text": candidate,
+                "score": score_text(candidate),
+                "known_prefix_match": bool(match),
+                "reencrypts": bool(reencrypts),
+                "verified": bool(match and reencrypts),
+            }
+        )
+    candidates.sort(
+        key=lambda item: (
+            -int(bool(item["verified"])),
+            -float(item["score"]),
+            int(item["key_length"]),
+        )
+    )
+    return candidates[: max(1, min(int(top), 50))]
+
+
+def known_plaintext_candidates(
+    text: str,
+    known_plaintext: str,
+    *,
+    max_key_length: int = 20,
+    top: int = 10,
+) -> list[dict[str, object]]:
+    """Known-prefix first: Caesar shift candidates plus Vigenère completions."""
+    if not known_plaintext:
+        return []
+    combined = known_prefix_shift(
+        text, known_plaintext, top=max(1, min(int(top), 5))
+    )
+    combined.extend(
+        vigenere_known_prefix(
+            text,
+            known_plaintext,
+            max_key_length=max_key_length,
+            top=max(1, min(int(top), 10)),
+        )
+    )
+    combined.sort(
+        key=lambda item: (
+            -int(bool(item["verified"])),
+            -int(bool(item["known_prefix_match"])),
+            -float(item["score"]),
+            str(item["method"]),
+            int(item.get("key_length", 0)),
+        )
+    )
+    unique: list[dict[str, object]] = []
+    seen_text: set[str] = set()
+    for item in combined:
+        text_value = str(item["text"])
+        if text_value in seen_text:
+            continue
+        seen_text.add(text_value)
+        unique.append(item)
+    return unique[: max(1, min(int(top), 50))]
 
 
 def identify_hash(value: str) -> list[str]:

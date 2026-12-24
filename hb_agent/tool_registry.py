@@ -74,7 +74,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "code": {"type": "string", "description": "要执行的 Python 代码"},
                     "timeout": {
                         "type": "integer",
-                        "description": "超时秒数，1-60，默认 15",
+                        "description": "超时秒数，默认 15；上限为当前任务剩余预算",
                     },
                 },
                 "required": ["code"],
@@ -95,7 +95,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "command": {"type": "string", "description": "要执行的命令"},
                     "timeout": {
                         "type": "integer",
-                        "description": "超时秒数，1-60，默认 15",
+                        "description": "超时秒数，默认 15；上限为当前任务剩余预算",
                     },
                 },
                 "required": ["command"],

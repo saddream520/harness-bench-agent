@@ -571,6 +571,11 @@ class ResearchEngine:
             self._research_timeout = DEFAULT_RESEARCH_TIMEOUT
         self._blocked_engines: set[str] = set()
 
+    @property
+    def timeout_seconds(self) -> float:
+        """Per-run research timeout before it is clamped to the global deadline."""
+        return self._research_timeout
+
     def set_deadline(self, deadline: float | None) -> None:
         self._deadline = None if deadline is None else float(deadline)
 

@@ -23,23 +23,13 @@ from .tools import (
     snapshot_files,
 )
 from .tool_registry import tool_names
+from .time_policy import TimePolicy
 from .trace import TraceWriter
 from .workspace_guard import WorkspaceGuard
 
 
 class AgentRunError(Exception):
     pass
-
-
-def _env_float(name: str, default: float, low: float, high: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return max(low, min(value, high))
 
 
 def _extract_content(message: dict[str, Any]) -> str:
@@ -159,25 +149,14 @@ class Agent:
         self._clock = clock or time.monotonic
         self._started_at = self._clock()
         self.context = context_policy or ContextPolicy.from_env()
-        if time_budget is None:
-            time_budget = _env_float(
-                "HB_TIME_BUDGET",
-                165.0,
-                30.0,
-                600.0,
-            )
-        if final_reserve is None:
-            final_reserve = _env_float(
-                "HB_FINAL_RESERVE",
-                30.0,
-                5.0,
-                120.0,
-            )
-        self.time_budget = max(5.0, float(time_budget))
-        self.final_reserve = max(
-            2.0,
-            min(float(final_reserve), self.time_budget - 3.0),
+        policy = TimePolicy.resolve(
+            time_budget=time_budget,
+            final_reserve=final_reserve,
         )
+        self.time_policy = policy
+        self.time_profile = policy.profile
+        self.time_budget = policy.time_budget
+        self.final_reserve = policy.final_reserve
         self.deadline = self._started_at + self.time_budget
         self.final_deadline = self.deadline - self.final_reserve
         deadline_setter = getattr(self.toolbox, "set_deadline", None)

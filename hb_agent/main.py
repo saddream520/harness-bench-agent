@@ -90,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
             system_prompt=runtime.system_prompt,
             tool_schemas=runtime.tool_schemas,
             log=log,
+            time_budget=runtime.time_policy.time_budget,
+            final_reserve=runtime.time_policy.final_reserve,
         )
         result = agent.run()
     except AgentRunError as exc:

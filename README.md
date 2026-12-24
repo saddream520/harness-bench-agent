@@ -12,7 +12,7 @@
 - 支持统一平台访问（`platform`）：通过共享注册层查看平台能力、定位候选对象、读取公开结构化指标，并统一返回歧义、鉴权、限流和不支持等状态；
 - 支持证据仲裁与结论承诺：按主体/属性/口径/时间分桶证据，有最佳候选时先给结论，并在收尾前审查过度保守的草稿；
 - 支持本地受信任 skills 与 connectors 的最小扩展机制：技能只注册元数据并用 `load_skill` 按需读取正文/资源，connector 需显式启用；内置 `cryptanalysis` 密码学/破译流程与标准库工具集；
-- 内置 180s 评测时间预算：临近截止停止工具、预留时间强制收尾，避免无结果超时；
+- 支持时间 profile：`benchmark` 默认 165s 总预算/30s 收尾（适配 180s 评测），`general` 默认 900s/60s（本地长任务）；工具子预算继承剩余总预算，临近截止停止工具、预留时间强制收尾，避免无结果超时；
 - 工具结果缓存、按 URL/参数隔离的抓取失败冷却与按搜索入口/目标域名隔离的 Jina 熔断，避免同一请求或坏路径反复消耗时间；
 - Agent trace 默认写到任务工作目录之外，并提供隔离的评测运行脚本；
 - 识别 prompt 中的图片附件，并以多模态图像内容发送给模型；
@@ -50,6 +50,7 @@ hb_agent/               Agent 核心包
   history_collectors.py 独立历史证据收集接口、fixture 适配器与覆盖校验
   evidence.py           证据仲裁与结论承诺：保守草稿识别、审查消息构造与提交解析
   timeutil.py           截止日期归一化、日期提取与相对时间处理
+  time_policy.py        benchmark/general 时间 profile、总预算与收尾预留策略
   attachments.py        prompt 图片识别、下载与多模态内容构造
   prompt.py             系统提示词
   runtime.py            主入口的显式依赖装配与运行时 manifest
@@ -102,8 +103,9 @@ python -m pip install -e ".[office]" -c requirements.lock
 | `HB_MAX_STEPS` | `40` | 模型工具循环最大轮数，范围 1–200 |
 | `HB_CONTEXT_TOKENS` | `64000` | 模型可见上下文的估算 token 上限，范围 4000–1000000；超过后先压缩更早的工具结果与工具调用参数，再保留最近工具结果 |
 | `HB_MAX_TOOL_CALLS_PER_STEP` | `8` | 单次模型响应中最多执行的工具调用数，范围 1–32；超出部分返回成对错误结果，`finish` 不受限制 |
-| `HB_TIME_BUDGET` | `165` | Agent 总时间预算秒数，范围 30–600；默认给 180s 评测上限留 15s 余量 |
-| `HB_FINAL_RESERVE` | `30` | 进入强制收尾预留的秒数，范围 5–120，且至少比总预算少 3s |
+| `HB_TIME_PROFILE` | `benchmark` | Agent 时间预算 profile：`benchmark` = 165s 总预算/30s 收尾（适配 180s 评测），`general` = 900s/60s（本地长任务）；仅支持这两个值 |
+| `HB_TIME_BUDGET` | 跟随 profile（benchmark 165 / general 900） | 覆盖 profile 的总时间预算秒数，范围 30–900；评测时不要超过 180s 安全边界 |
+| `HB_FINAL_RESERVE` | 跟随 profile（benchmark 30 / general 60） | 覆盖 profile 的强制收尾预留秒数，范围 5–120，最终至少比总预算少 3s |
 | `HB_COMMITMENT_REVIEW` | `1` | 设为 `0`/`false`/`off` 可关闭收尾前对“无法确认/未能确证/证据不足”等保守草稿的证据仲裁审查 |
 | `HB_RESEARCH_TIMEOUT` | `45` | 单次 `research` 的时间上限秒数，范围 8–90 |
 | `HB_TRACE_DIR` | 空（使用 `%TEMP%\hb_agent_traces`） | Agent trace 输出目录；不能位于任务工作目录内，否则自动回退到系统临时目录 |
@@ -147,7 +149,7 @@ python -m pip install -e ".[office]" -c requirements.lock
 python -m unittest discover -s tests -t . -v
 ```
 
-当前测试集共 232 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、本地技能元数据/懒加载/资源访问保护、connector 清单发现/显式启用/工具冲突检查、内置 `cryptanalysis` 技能与 `crypto_kit` 工具集、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
+当前测试集共 249 个测试，覆盖时间 profile/工具子预算继承/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、本地技能元数据/懒加载/资源访问保护、connector 清单发现/显式启用/工具冲突检查、内置 `cryptanalysis` 技能与 `crypto_kit` 工具集、结构化线索提取、编码指纹、有界多层递归解码、已知明文优先与候选重放验证、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
 
 运行端到端自测（自动启动 mock 网关并在临时目录执行 Agent）：
 
@@ -242,8 +244,8 @@ python -m hb_agent --baseurl "https://<模型网关>/v1" --key "<临时凭据>" 
 
 - **为什么自研轻量循环**：现成 Agent 框架通常自带模型配置、交互式状态和额外出网行为，难以严格满足六参数调用、非流式请求、唯一结果标记和密钥脱敏要求。当前实现是纯 Python 的轻量工具循环，行为可控，便于针对评测契约调整。
 - **运行期装配与扩展边界**：`runtime.py` 是主入口的默认装配层，显式构造 Web 客户端、平台注册表、检索、历史、工具箱、技能注册表、connector 注册表、system prompt 和 tool schema；`tool_registry.py` 负责基础 schema、平台 schema 以及技能/connector schema 的合并和重名检查。模块导入时不再创建默认注册表或默认 prompt，`Agent` 可接收显式 prompt/schema，`Toolbox` 可注入依赖；当前默认平台适配器仍全部启用。技能启动时只从仓库内置位置和 `HB_SKILLS_DIRS` 读取元数据，正文与资源在 `load_skill` 时按需读取；connector 只扫描清单，只有 `HB_CONNECTORS` 显式列出的名称才导入 `entrypoint` 并注册工具。当前信任边界仅限调用方自己放置的本地受信任目录，`permissions` 字段仅展示、不强制执行；已显式启用的 connector 代码与技能脚本仍通过 `run_python` 在同一进程权限下运行。正式入口策略和平台默认加载策略尚未决策。
-- **本地技能与 connector 最小协议**：技能目录包含 `skill.json`（`name` 必须与目录名一致，另有 `version`、`description`、`when_to_use`、`permissions`）和 `SKILL.md`，正文不进入启动时的系统提示，只能通过 `load_skill(name, resource?)` 读取，资源路径限制在技能目录内且禁止直接读取元数据或正文。内置技能 `cryptanalysis` 提供编码/古典密码/XOR/哈希识别/RSA 数论攻击流程，其 `scripts/crypto_kit.py` 只依赖标准库，由模型通过 `run_python` 加载调用。connector 目录包含 `connector.json`（`name` 必须与目录名一致，带 `entrypoint`、`tools` 等）和 Python 入口；入口必须提供 `call_tool(tool, arguments)`，工具名不得与内置工具或其他 connector 冲突。发现阶段只读取 JSON，不执行任何代码。
-- **时间预算与停止条件**：评测单题上限为 180s，Agent 默认总预算 165s、最后 30s 进入强制收尾；到点后拒绝继续执行工具，只允许一次收尾模型调用。LLM 请求、搜索、抓取、`research` 都接收剩余时间，搜索计划最多 4 条，只把相关性达标的证据计入核验；同一查询/URL/参数命中成功缓存；抓取失败按 URL、`max_chars` 和 `as_of` 组合分别记忆，同一组合首次失败后仍允许再次尝试，连续失败 2 次后冷却 30 秒，冷却结束可再试，历史快照失败不会阻塞普通抓取。Jina 熔断按作用域隔离：`jina-bing`、`jina-ddg` 以及每个抓取目标域名分别计数，连续失败 2 次后仅冷却该入口 30 秒，冷却结束只放行一个半开试探，其他搜索入口、其他域名和直接抓取不受影响。目标是提升通用检索能力，不为具体题目写死答案或绕过平台限制。
+- **本地技能与 connector 最小协议**：技能目录包含 `skill.json`（`name` 必须与目录名一致，另有 `version`、`description`、`when_to_use`、`permissions`）和 `SKILL.md`，正文不进入启动时的系统提示，只能通过 `load_skill(name, resource?)` 读取，资源路径限制在技能目录内且禁止直接读取元数据或正文。内置技能 `cryptanalysis` 提供结构化线索提取、编码指纹、有界多层递归解码、候选排序、已知明文优先与重放验证，以及古典密码/XOR/哈希识别/RSA 数论攻击流程；其 `scripts/crypto_kit.py` 只依赖标准库，由模型通过 `run_python` 加载调用。connector 目录包含 `connector.json`（`name` 必须与目录名一致，带 `entrypoint`、`tools` 等）和 Python 入口；入口必须提供 `call_tool(tool, arguments)`，工具名不得与内置工具或其他 connector 冲突。发现阶段只读取 JSON，不执行任何代码。
+- **时间 profile 与工具子预算**：评测单题上限为 180s，默认 `benchmark` profile 总预算 165s、最后 30s 进入强制收尾；`general` profile 总预算 900s、最后 60s 收尾，适合本地长任务，不要用于 180s 评测。`HB_TIME_PROFILE` 选择 profile，`HB_TIME_BUDGET` / `HB_FINAL_RESERVE` 可覆盖 profile 默认值（总预算范围 30–900s、收尾预留范围 5–120s）。到点后拒绝继续执行工具，只允许一次收尾模型调用。LLM 请求、搜索、抓取、`research` 都接收剩余时间，`run_python`/`run_shell` 默认 15s，实际超时取请求值与剩余总预算（扣除收尾预留）的较小值，不再有固定 60s 上限。搜索计划最多 4 条，只把相关性达标的证据计入核验；同一查询/URL/参数命中成功缓存；抓取失败按 URL、`max_chars` 和 `as_of` 组合分别记忆，同一组合首次失败后仍允许再次尝试，连续失败 2 次后冷却 30 秒，冷却结束可再试，历史快照失败不会阻塞普通抓取。Jina 熔断按作用域隔离：`jina-bing`、`jina-ddg` 以及每个抓取目标域名分别计数，连续失败 2 次后仅冷却该入口 30 秒，冷却结束只放行一个半开试探，其他搜索入口、其他域名和直接抓取不受影响。运行清单 stderr 的 `time` 字段显示实际 profile、总预算、收尾预留、搜索/抓取/archive/`research` 子预算和本地计算策略。目标是提升通用检索能力，不为具体题目写死答案或绕过平台限制。
 - **上下文预算与恢复**：每次模型调用前按保守估算检查可见上下文（默认上限由 `HB_CONTEXT_TOKENS` 控制）；超出上限时不删除消息，也不破坏 assistant `tool_calls` 与 tool 结果的配对，而是把较早的工具结果裁剪到 4000/1500/500 字符并保留最近工具结果，必要时再压缩过大的工具调用参数和较早的 assistant 文本。模型服务返回 HTTP 400/413 且错误内容表明上下文超限时，Agent 先压缩再最多重试 2 次，而不是直接终止整题；单次模型响应最多执行 `HB_MAX_TOOL_CALLS_PER_STEP` 个工具调用，其余调用会收到成对的“未执行”错误结果，`finish` 始终优先处理。
 - **轨迹与工作目录隔离**：Agent trace 默认写到系统临时目录，并拒绝把 `HB_TRACE_DIR` 设在自身任务工作目录内。评测运行脚本进一步把 Harness 工作目录和 trace 目录分到独立运行目录，避免旧 `题目调用轨迹`/`hb_trace_*.jsonl` 被新一次作答读到；这是工作环境设计，不是针对某道题的规则。
 - **运行轨迹文件保护**：工作目录中的 `题目调用轨迹/`、`HB_PROTECTED_PATHS` 指定的路径以及当前 `hb_trace_*.jsonl` 都被视为受保护路径。`list_dir` 不展示它们，`read_file`/`write_file`/`list_dir` 拒绝访问，目录快照与自动产物发现跳过它们，结果契约也不会把显式或自动发现的受保护路径写入交付 `outputs`。
@@ -279,7 +281,7 @@ gcc -O2 -municode -Wall -Wextra -o hb-agent.exe launcher.c
 5. **Office/PDF 处理失败**：确认已执行 `python -m pip install -r requirements.txt`（或 `python -m pip install -e ".[office]" -c requirements.lock`），且 Agent 的 `run_python` 使用的是装有这些包的同一个 Python。
 6. **`web_search` / `web_fetch` / `research` 返回联网错误或证据不足**：先确认 `beautifulsoup4`、`lxml` 已安装；某些搜索源会触发免费额度限制或验证码（Tavily、AnySearch、百度、今日头条、Bing、Jina 都可能），Agent 会自动换源。使用 `run_bench.ps1` 时，启动前会先跑一次 `scripts/check_providers.py`，Key 无效会在整场评测开始前报错；单独运行 Agent 时可设置 `HB_TAVILY_API_KEY`（或 `TAVILY_API_KEY`）、`HB_ANYSEARCH_KEY` / `HB_JINA_API_KEY` 减少限流。Tavily 出现 401/403/429/432/433 时本次运行会停用它并换源，请检查 Key、余额和配额；没有 Key 时可用 `HB_TAVILY_KEYLESS=1` 尝试 keyless 模式，但可能受 IP 限流。如果所在网络需要代理，设置 `HTTP_PROXY` / `HTTPS_PROXY`，或启用系统代理。Agent 不会在错误信息中泄露凭据。
 7. **图片题反复用 `run_python` 分析像素或预检失败**：确认模型支持 OpenAI 兼容的 `image_url` 多模态输入。图片下载或格式处理失败时，stderr 会记录“预处理失败”，可检查 `HB_IMAGE_*` 相关变量与网络；若网关返回 `当前题目达到模型调用上限`，该题模型调用额度已耗尽，Agent 不会重试这一配额错误，需要重新开始题目/预检流程。
-8. **单题跑到 3 分钟左右直接超时、没有 `<hb_result>`**：这是评测时限，不是协议错误。Agent 默认 165s 总预算并在最后 30s 强制收尾；可通过 `HB_TIME_BUDGET` / `HB_FINAL_RESERVE` 收紧（不建议放大到接近或超过 180s）。同时确认 `research`、搜索和抓取没有卡在不可达网络源上。
+8. **单题跑到 3 分钟左右直接超时、没有 `<hb_result>`**：这是评测时限，不是协议错误。评测使用默认 `benchmark` profile（165s 总预算、最后 30s 强制收尾）；不要为了延长本地任务而在 `run_bench`/Harness Bench 中设置 `HB_TIME_PROFILE=general` 或把预算放大到接近/超过 180s。本地长任务可使用 `general` profile（900s/60s），排查时看 stderr `运行清单` 的 `time` 字段确认实际 profile、总预算和收尾预留。同时确认 `research`、搜索和抓取没有卡在不可达网络源上。
 9. **找不到 `hb_trace_*.jsonl`**：默认在 `%TEMP%\hb_agent_traces\`，使用 `run_bench.ps1` 时在同次运行目录的 `agent_traces\`；如果 `HB_TRACE_DIR` 被设到任务工作目录内，Agent 会拒绝并回退到系统临时目录。
 10. **历史统计题返回 `partial` / `conflict` 或 `value: null`**：这说明现有证据的覆盖区间不完整，或不同来源互相矛盾，不是数值计算失败。应继续补齐截止日快照、变化记录和完整覆盖区间，或换官方报告/历史快照；不要把非 `exact`/`derived` 的结果当成精确答案，也不要用今天的当前值直接回答历史题。
 11. **HTTP 400/413 提到 context length、too many tokens 或上下文超限**：普通模型网关的上下文超限会被 Agent 识别，压缩工具结果/参数后最多重试 2 次；若仍失败，通常是单条 system/user 输入本身超过网关上限，需缩短输入或换更大上下文窗口的模型，而不是把 `HB_CONTEXT_TOKENS` 当作网关上限强行调大。

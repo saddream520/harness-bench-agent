@@ -11,6 +11,7 @@ from hb_agent.connectors import ConnectorRegistry
 from hb_agent.platform_registry import PlatformRegistry
 from hb_agent.runtime import build_runtime
 from hb_agent.skills import SkillRegistry
+from hb_agent.time_policy import TimePolicy
 from hb_agent.tool_registry import build_tool_schemas
 from hb_agent.tools import Toolbox
 
@@ -108,6 +109,35 @@ print("import-ok")
                 toolbox.tool_schemas(),
                 build_tool_schemas(registry),
             )
+
+    def test_manifest_exposes_profile_budget_reserve_and_tool_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            policy = TimePolicy("general", 900.0, 60.0)
+            runtime = build_runtime(Path(temp_dir), time_policy=policy)
+            time_info = runtime.manifest["time"]
+            self.assertIs(runtime.time_policy, policy)
+            self.assertEqual(time_info["profile"], "general")
+            self.assertEqual(time_info["budget_seconds"], 900.0)
+            self.assertEqual(time_info["final_reserve_seconds"], 60.0)
+            limits = time_info["tool_limits"]
+            self.assertEqual(
+                limits["web_search_seconds"],
+                runtime.toolbox.web.search_timeout,
+            )
+            self.assertEqual(
+                limits["web_fetch_seconds"],
+                runtime.toolbox.web.fetch_timeout,
+            )
+            self.assertEqual(
+                limits["web_archive_seconds"],
+                runtime.toolbox.web.archive_timeout,
+            )
+            self.assertEqual(
+                limits["research_seconds"],
+                runtime.toolbox.research.timeout_seconds,
+            )
+            self.assertEqual(limits["local_compute_default_seconds"], 15)
+            self.assertEqual(limits["local_compute_max"], "remaining_budget")
 
     def test_runtime_injects_skill_metadata_and_loads_body_on_demand(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

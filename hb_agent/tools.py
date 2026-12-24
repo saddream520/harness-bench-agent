@@ -18,6 +18,7 @@ from .skills import SkillError, SkillRegistry
 from .tool_registry import build_tool_schemas
 from .webtools import WebClient, real_url
 from .workspace_guard import WorkspaceGuard
+from .time_policy import LOCAL_COMPUTE_DEFAULT_TIMEOUT
 
 MAX_READ_BYTES = 512 * 1024
 MAX_WRITE_BYTES = 10 * 1024 * 1024
@@ -686,7 +687,10 @@ class Toolbox:
         code = arguments.get("code")
         if not isinstance(code, str) or not code.strip():
             raise ToolError("code 必须是非空字符串")
-        timeout = _clamp_timeout(arguments.get("timeout"), default=15)
+        timeout = _clamp_timeout(
+            arguments.get("timeout"),
+            default=LOCAL_COMPUTE_DEFAULT_TIMEOUT,
+        )
         timeout = self._bounded_timeout(timeout)
         return self._run_process(
             [sys.executable, "-"],
@@ -698,7 +702,10 @@ class Toolbox:
         command = arguments.get("command")
         if not isinstance(command, str) or not command.strip():
             raise ToolError("command 必须是非空字符串")
-        timeout = _clamp_timeout(arguments.get("timeout"), default=15)
+        timeout = _clamp_timeout(
+            arguments.get("timeout"),
+            default=LOCAL_COMPUTE_DEFAULT_TIMEOUT,
+        )
         timeout = self._bounded_timeout(timeout)
         if os.name == "nt":
             args = [
@@ -962,7 +969,9 @@ def _clamp_timeout(value: Any, default: int) -> int:
         timeout = int(value)
     except (TypeError, ValueError) as exc:
         raise ToolError("timeout 必须是数字") from exc
-    return max(1, min(timeout, 60))
+    # The actual upper bound comes from the Toolbox deadline (the remaining
+    # time before the final-staging reserve), not from a fixed per-tool cap.
+    return max(1, timeout)
 
 
 def _clamp_int(
