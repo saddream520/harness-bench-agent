@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import json
+import string
 import unittest
 from pathlib import Path
+
+from hb_agent.verification import CompletionGate, EvidenceLedger, VerificationContext
 
 
 KIT_PATH = (
@@ -136,6 +140,144 @@ class CryptoKitTests(unittest.TestCase):
         self.assertFalse(forged["chain_matches"])
         self.assertFalse(forged["verified"])
 
+    def test_7d_cipher_requires_a_constraint_bound_proof_after_regression(self) -> None:
+        kit = self.kit
+        ciphertext = "7D58535F4B525841494D494F7B54455246"
+        prompt = (
+            f"密文 {ciphertext}，flag 格式为 FRET{{...}}，"
+            "请解密得到 flag。"
+        )
+        for answer in ("FRET{MIRROR_SX}", "FRET{LRNRZCIP_HC}"):
+            report = CompletionGate().check(
+                prompt=prompt,
+                answer=answer,
+                outputs=(),
+                ledger=EvidenceLedger(),
+            )
+            self.assertTrue(
+                any(result.status == "blocked" for result in report.results),
+                (answer, report),
+            )
+
+        proof = kit.verify_candidate(
+            ciphertext,
+            "FRET{OIMIAXRK_SX}",
+            ["hex", "reverse"],
+            known_prefixes="FRET{",
+        )
+        self.assertTrue(proof["crypto_proof"]["constraint_evidence"]["verified"])
+        ledger = EvidenceLedger()
+        ledger.record(
+            step=1,
+            call_id="call_py",
+            tool="run_python",
+            arguments={},
+            result="exit_code=0\n[stdout]\n" + json.dumps(proof, ensure_ascii=False),
+            ok=True,
+        )
+        report = CompletionGate().check(
+            prompt=prompt,
+            answer="FRET{OIMIAXRK_SX}",
+            outputs=(),
+            ledger=ledger,
+        )
+        self.assertTrue(report.passed, report)
+
+    def test_verification_requires_explicit_constraints(self) -> None:
+        kit = self.kit
+        plaintext = "FLAG{NO_CONSTRAINT_BUT_VALID_CHAIN}"
+        encoded = base64.b64encode(plaintext.encode()).decode()
+        verdict = kit.verify_candidate(encoded, plaintext, ["base64"])
+        self.assertTrue(verdict["chain_matches"])
+        self.assertFalse(verdict["verified"])
+        self.assertNotIn("crypto_proof", verdict)
+        self.assertIn("缺少显式", verdict["reason"])
+
+    def test_proof_helpers_expose_constraints_and_heuristic_marker(self) -> None:
+        kit = self.kit
+        verified = kit.proof_caesar(
+            "KHOOR ZRUOG",
+            3,
+            known_prefixes="HELLO",
+        )
+        self.assertTrue(verified["verified"])
+        proof = verified["crypto_proof"]
+        self.assertEqual(proof["kind"], "caesar")
+        self.assertEqual(proof["shift"], 3)
+        self.assertFalse(proof["heuristic_only"])
+        self.assertTrue(proof["constraint_evidence"]["verified"])
+        unconstrained = kit.proof_caesar("KHOOR ZRUOG", 3)
+        self.assertFalse(unconstrained["verified"])
+        self.assertFalse(
+            unconstrained["crypto_proof"]["constraint_evidence"]["verified"]
+        )
+        heuristic = kit.proof_caesar(
+            "KHOOR ZRUOG",
+            3,
+            known_prefixes="HELLO",
+            heuristic_only=True,
+        )
+        self.assertTrue(heuristic["verified"])
+        self.assertTrue(heuristic["crypto_proof"]["heuristic_only"])
+
+    def test_classify_cipher_and_heuristic_limits(self) -> None:
+        kit = self.kit
+        plaintext = (
+            "the quick brown fox jumps over the lazy dog and then runs "
+            "through the green forest because every good agent must "
+            "solve the problem with reliable evidence and careful "
+            "analysis while keeping the final answer short and clear "
+            "for the user"
+        )
+        classified = kit.classify_cipher(kit.rot(plaintext, 3))
+        candidates = {
+            item["cipher"]: item for item in classified["candidates"]
+        }
+        self.assertIn("caesar", candidates)
+        self.assertEqual(candidates["caesar"]["proof_shift"], 3)
+        self.assertIn("substitution", candidates)
+        self.assertTrue(any(
+            "启发式" in note or "假设" in note
+            for note in classified["notes"]
+        ))
+        guide = kit.heuristic_guide("substitution_solver")
+        self.assertEqual(guide["method"], "substitution_solver")
+        self.assertIn("150", guide["applicable_length"])
+        self.assertIn("英语", guide["languages"])
+        self.assertIn("不能作为精确", guide["false_positive_risks"])
+        all_guides = kit.heuristic_guide()
+        self.assertIn("frequency", all_guides["methods"])
+        self.assertIn("general_warning", all_guides)
+
+    def test_substitution_solver_marks_heuristic_candidate(self) -> None:
+        kit = self.kit
+        plaintext = (
+            "the quick brown fox jumps over the lazy dog and then runs "
+            "through the green forest because every good agent must "
+            "solve the problem with reliable evidence and careful "
+            "analysis while keeping the final answer short and clear "
+            "for the user"
+        )
+        mapping = dict(
+            zip(string.ascii_lowercase, "qwertyuiopasdfghjklzxcvbnm")
+        )
+        ciphertext = "".join(mapping.get(char, char) for char in plaintext)
+        solver = kit.solve_substitution(
+            ciphertext,
+            iterations=6000,
+            restarts=8,
+            top=1,
+            seed=0,
+        )
+        self.assertEqual(solver["method"], "substitution_solver")
+        self.assertTrue(solver["heuristic_only"])
+        self.assertEqual(solver["status"], "candidate_only")
+        winner = solver["candidates"][0]
+        self.assertEqual(winner["candidate"], plaintext)
+        self.assertTrue(winner["heuristic_only"])
+        self.assertTrue(winner["crypto_proof"]["heuristic_only"])
+        self.assertTrue(winner["crypto_proof"]["mapping"])
+
     def test_recursive_decode_respects_bounds(self) -> None:
         kit = self.kit
         encoded = base64.b64encode(b"FLAG{BOUNDED}").decode()
@@ -231,6 +373,126 @@ class CryptoKitTests(unittest.TestCase):
             53,
         )
         self.assertEqual(decrypted["m"], message)
+
+    def test_classification_solver_proof_passes_completion_gate(self) -> None:
+        kit = self.kit
+        plaintext = "HELLO WORLD THIS IS A LONG ENOUGH CAESAR SAMPLE"
+        ciphertext = kit.rot(plaintext, 3)
+        prompt = f"已知明文前缀 HELLO，密文 {ciphertext}，请解密。"
+
+        classified = kit.classify_cipher(ciphertext)
+        caesar = next(
+            item
+            for item in classified["candidates"]
+            if item["cipher"] == "caesar"
+        )
+        self.assertEqual(caesar["proof_shift"], 3)
+
+        solved = kit.known_prefix_shift(ciphertext, "HELLO")
+        self.assertTrue(solved[0]["verified"])
+        proof = kit.proof_caesar(
+            ciphertext,
+            int(solved[0]["shift"]),
+            known_prefixes=["HELLO"],
+        )
+        self.assertTrue(proof["crypto_proof"]["constraint_evidence"]["verified"])
+
+        ledger = EvidenceLedger()
+        ledger.record(
+            step=1,
+            call_id="call_py",
+            tool="run_python",
+            arguments={"code": "print(json.dumps(proof))"},
+            result="exit_code=0\n[stdout]\n" + json.dumps(proof, ensure_ascii=False),
+            ok=True,
+        )
+        context = VerificationContext(
+            prompt=prompt,
+            answer=plaintext,
+            outputs=(),
+            ledger=ledger,
+        )
+        report = CompletionGate().check(
+            prompt=context.prompt,
+            answer=context.answer,
+            outputs=(),
+            ledger=ledger,
+        )
+        self.assertTrue(report.passed, report)
+        self.assertIn("crypto_proof", [item.verifier for item in report.results])
+
+    def test_gate_rejects_wrong_candidates_even_with_well_formed_proof(self) -> None:
+        kit = self.kit
+        plaintext = "HELLO WORLD THIS IS A LONG ENOUGH CAESAR SAMPLE"
+        ciphertext = kit.rot(plaintext, 3)
+        prompt = f"已知明文前缀 HELLO，密文 {ciphertext}，请解密。"
+        proof = kit.proof_caesar(ciphertext, 3, known_prefixes=["HELLO"])
+
+        def report_for(answer: str, candidate_proof: dict[str, object]):
+            ledger = EvidenceLedger()
+            ledger.record(
+                step=1,
+                call_id="call_py",
+                tool="run_python",
+                arguments={},
+                result="exit_code=0\n[stdout]\n"
+                + json.dumps(candidate_proof, ensure_ascii=False),
+                ok=True,
+            )
+            return CompletionGate().check(
+                prompt=prompt,
+                answer=answer,
+                outputs=(),
+                ledger=ledger,
+            )
+
+        wrong_answer = report_for(plaintext[:-1] + "X", proof)
+        self.assertTrue(wrong_answer.passed is False, wrong_answer)
+        self.assertTrue(
+            any(item.status == "blocked" for item in wrong_answer.results),
+            wrong_answer,
+        )
+
+        wrong_proof = kit.proof_caesar(
+            ciphertext,
+            4,
+            known_prefixes=["HELLO"],
+        )
+        wrong_candidate = kit.rot(ciphertext, -4)
+        wrong_shift = report_for(wrong_candidate, wrong_proof)
+        self.assertTrue(
+            any(item.status == "blocked" for item in wrong_shift.results),
+            wrong_shift,
+        )
+
+    def test_short_substitution_solver_failure_stays_heuristic(self) -> None:
+        kit = self.kit
+        plaintext = "attacks at dawn"
+        key = "qwertyuiopasdfghjklzxcvbnm"
+        encrypt = {
+            source: target
+            for source, target in zip(string.ascii_lowercase, key)
+        }
+        ciphertext = "".join(
+            encrypt.get(char.lower(), char) for char in plaintext
+        )
+        result = kit.solve_substitution(ciphertext, seed=0)
+        self.assertEqual(result["status"], "candidate_only")
+        self.assertTrue(result["heuristic_only"])
+        self.assertTrue(result["candidates"])
+        self.assertTrue(
+            all(item["candidate"].lower() != plaintext for item in result["candidates"])
+        )
+        self.assertTrue(
+            all(
+                item["heuristic_only"]
+                and item["crypto_proof"]["heuristic_only"]
+                for item in result["candidates"]
+            )
+        )
+        self.assertTrue(
+            any("单表替换求解通常不可靠" in item for item in result["warnings"])
+        )
 
 
 if __name__ == "__main__":

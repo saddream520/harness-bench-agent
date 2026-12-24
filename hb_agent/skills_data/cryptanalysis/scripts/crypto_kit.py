@@ -8,10 +8,13 @@ from __future__ import annotations
 import base64
 import binascii
 import math
+import random
 import re
 import string
 import urllib.parse
+from array import array
 from collections import Counter, deque
+from pathlib import Path
 
 
 ENGLISH_FREQ = {
@@ -779,6 +782,10 @@ def _decode_operation(text: str, operation: str) -> str | None:
     value = text.strip()
     if not value:
         return None
+    if operation == "atbash":
+        return atbash(value)
+    if operation in {"rot13", "rot-13"}:
+        return rot(value, 13)
     if operation == "reverse":
         return value[::-1] if len(value) > 1 else None
     if operation == "hex":
@@ -1081,8 +1088,9 @@ def verify_candidate(
     """Replay a decode chain and check explicit format/prefix constraints.
 
     ``chain_matches`` is mechanical proof that the chain transforms the input
-    into the candidate. ``verified`` additionally requires a supplied known
-    prefix/plaintext or a flag-like shape; a heuristic score is never enough.
+    into the candidate. ``verified`` additionally requires an explicit known
+    prefix/plaintext constraint; a flag-like shape or heuristic score alone is
+    never enough.
     """
     current: str | None = original.strip()
     operations = list(chain or [])
@@ -1114,17 +1122,17 @@ def verify_candidate(
         for value in (prefix_match, plaintext_match)
         if value is not None
     ]
-    constraint_ok = all(constraints) if constraints else flag_like
+    constraint_ok = bool(constraints) and all(constraints)
     verified = bool(chain_matches and constraint_ok)
     if not chain_matches:
         reason = "解码链重放结果与候选不一致"
     elif constraints and not constraint_ok:
         reason = "候选不满足已知前缀/明文约束"
-    elif not constraints and not flag_like:
-        reason = "缺少已知格式/前缀约束，且候选非 flag 形态"
+    elif not constraints:
+        reason = "缺少显式的已知前缀/明文约束；只有 flag 形态不足以自证"
     else:
         reason = "解码链与约束一致"
-    return {
+    result: dict[str, object] = {
         "chain_matches": bool(chain_matches),
         "chain": operations,
         "recomputed": recomputed,
@@ -1136,6 +1144,24 @@ def verify_candidate(
         "reason": reason,
         "score": score_text(candidate),
     }
+    if verified:
+        result["crypto_proof"] = {
+            "kind": "encoding_chain",
+            "ciphertext": original.strip(),
+            "candidate": candidate,
+            "layers": operations,
+            "heuristic_only": False,
+            "constraint_evidence": {
+                "flag_like": flag_like,
+                "known_prefixes": prefixes,
+                "known_plaintexts": plaintexts,
+                "known_prefix_match": prefix_match,
+                "known_plaintext_match": plaintext_match,
+                "constraints_supplied": bool(constraints),
+                "verified": bool(constraint_ok),
+            },
+        }
+    return result
 
 
 def _letters_only(text: str) -> str:
@@ -1301,6 +1327,869 @@ def known_plaintext_candidates(
         seen_text.add(text_value)
         unique.append(item)
     return unique[: max(1, min(int(top), 50))]
+
+
+def _normalize_substitution_mapping(mapping: object) -> dict[str, str]:
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError("substitution mapping 必须是非空对象")
+    normalized: dict[str, str] = {}
+    for raw_key, raw_value in mapping.items():
+        key = str(raw_key)
+        value = str(raw_value)
+        if (
+            len(key) != 1
+            or key.upper() not in string.ascii_uppercase
+            or len(value) != 1
+            or value.upper() not in string.ascii_uppercase
+        ):
+            raise ValueError("substitution mapping 的键和值都必须是单个 ASCII 字母")
+        upper_key = key.upper()
+        upper_value = value.upper()
+        if upper_key in normalized and normalized[upper_key] != upper_value:
+            raise ValueError("substitution mapping 对同一密文字母给出了多个明文")
+        normalized[upper_key] = upper_value
+    if len(set(normalized.values())) != len(normalized):
+        raise ValueError("substitution mapping 不是一一映射")
+    return normalized
+
+
+def _apply_substitution_mapping(text: str, mapping: dict[str, str]) -> str:
+    output: list[str] = []
+    for char in text:
+        if char.isalpha() and char.isascii():
+            mapped = mapping.get(char.upper())
+            if mapped is None:
+                raise ValueError(f"substitution mapping 未覆盖密文字母 {char}")
+            output.append(mapped if char.isupper() else mapped.lower())
+        else:
+            output.append(char)
+    return "".join(output)
+
+
+def _constraint_evidence(
+    candidate: str,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, object]:
+    prefixes = _normalise_prefixes(known_prefixes)
+    plaintexts = _normalise_prefixes(known_plaintexts)
+    prefix_match = (
+        any(candidate.startswith(prefix) for prefix in prefixes)
+        if prefixes
+        else None
+    )
+    plaintext_match = (
+        any(candidate.startswith(plaintext) for plaintext in plaintexts)
+        if plaintexts
+        else None
+    )
+    constraints = [
+        value
+        for value in (prefix_match, plaintext_match)
+        if value is not None
+    ]
+    flag_like = is_flag_like(candidate)
+    verified = bool(constraints) and all(constraints)
+    return {
+        "flag_like": flag_like,
+        "known_prefixes": prefixes,
+        "known_plaintexts": plaintexts,
+        "known_prefix_match": prefix_match,
+        "known_plaintext_match": plaintext_match,
+        "constraints_supplied": bool(constraints),
+        "verified": verified,
+    }
+
+
+def _proof_envelope(
+    *,
+    candidate: str,
+    ciphertext: str,
+    kind: str,
+    parameters: dict[str, object],
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    evidence = _constraint_evidence(candidate, known_prefixes, known_plaintexts)
+    return {
+        "candidate": candidate,
+        **evidence,
+        "crypto_proof": {
+            "kind": kind,
+            "ciphertext": ciphertext.strip(),
+            "candidate": candidate,
+            "heuristic_only": bool(heuristic_only),
+            "constraint_evidence": evidence,
+            **parameters,
+        },
+    }
+
+
+def proof_encoding_chain(
+    ciphertext: str,
+    layers: list[str] | tuple[str, ...],
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    """Replay an encoding chain and return a runtime-verifiable proof."""
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    operations = [str(item).strip().lower() for item in layers]
+    if not operations:
+        raise ValueError("layers 至少需要一层")
+    current = ciphertext.strip()
+    for operation in operations:
+        decoded = _decode_operation(current, operation)
+        if decoded is None:
+            raise ValueError(f"无法按层 {operation!r} 解码当前中间结果")
+        current = decoded
+    return _proof_envelope(
+        candidate=current,
+        ciphertext=ciphertext,
+        kind="encoding_chain",
+        parameters={"layers": operations},
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+    )
+
+
+def proof_substitution(
+    ciphertext: str,
+    mapping: dict[str, str],
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    """Decrypt with a ciphertext->plaintext mapping and emit a proof."""
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    normalized = _normalize_substitution_mapping(mapping)
+    candidate = _apply_substitution_mapping(ciphertext.strip(), normalized)
+    return _proof_envelope(
+        candidate=candidate,
+        ciphertext=ciphertext,
+        kind="substitution",
+        parameters={"mapping": normalized},
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+    )
+
+
+def proof_caesar(
+    ciphertext: str,
+    shift: int,
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    """Decrypt a Caesar cipher. ``shift`` is the encryption shift (A->D = 3)."""
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    normalized_shift = int(shift) % 26
+    candidate = rot(ciphertext.strip(), -normalized_shift)
+    return _proof_envelope(
+        candidate=candidate,
+        ciphertext=ciphertext,
+        kind="caesar",
+        parameters={"shift": normalized_shift},
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+    )
+
+
+def proof_atbash(
+    ciphertext: str,
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    candidate = atbash(ciphertext.strip())
+    return _proof_envelope(
+        candidate=candidate,
+        ciphertext=ciphertext,
+        kind="atbash",
+        parameters={},
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+    )
+
+
+def proof_vigenere(
+    ciphertext: str,
+    key: str,
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    if not isinstance(key, str) or not _letters_only(key):
+        raise ValueError("Vigenere key 至少需要一个 ASCII 字母")
+    candidate = vigenere(ciphertext.strip(), key, decode=True)
+    return _proof_envelope(
+        candidate=candidate,
+        ciphertext=ciphertext,
+        kind="vigenere",
+        parameters={"key": key},
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+    )
+
+
+def proof_rail_fence(
+    ciphertext: str,
+    rails: int,
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    rails = int(rails)
+    if rails < 2 or rails > len(ciphertext.strip()):
+        raise ValueError("rails 必须在 2 到密文长度之间")
+    candidate = rail_fence_decode(ciphertext.strip(), rails)
+    return _proof_envelope(
+        candidate=candidate,
+        ciphertext=ciphertext,
+        kind="rail_fence",
+        parameters={"rails": rails},
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+    )
+
+
+_HEURISTIC_GUIDE: dict[str, dict[str, object]] = {
+    "fingerprint_text": {
+        "applicable_length": "任意；编码特征越明显越可靠，短字符串容易误报。",
+        "languages": "编码层与语言无关；Morse 只支持拉丁字母、数字和有限标点。",
+        "false_positive_risks": "Base64 字符集重叠、可打印字节偶然解出文本、纯字母文本被误判为 Base32；必须以实际解码结果和后续重放为准。",
+    },
+    "frequency": {
+        "applicable_length": "英文单表替换通常至少 100 个字母才趋于稳定；<50 个字母只能作弱线索。",
+        "languages": "仅 ENGLISH_FREQ 的英语字母频率；其他语言会系统性偏差。",
+        "false_positive_risks": "短文本、专有名词、flag/数字/符号、刻意平坦分布会误判；频率从不单独证明明文。",
+    },
+    "index_of_coincidence": {
+        "applicable_length": "英语单表/多表区分建议 >=150 个字母；80-150 仅作参考，<80 基本不可靠。",
+        "languages": "英语参考值约 0.066，随机/多表约 0.038；其他语言不同。",
+        "false_positive_risks": "短文本波动大；Vigenere 的某些周期可偶然抬高 IoC；不是分类证明。",
+    },
+    "caesar_bruteforce": {
+        "applicable_length": "有已知前缀/flag 形态时 4-8 个字母即可定位；仅凭英文评分建议 >=60 个字母。",
+        "languages": "仅对 ASCII 拉丁字母做 26 位移位；语言评分面向英语。",
+        "false_positive_risks": "短文本上 score_text 可偶然偏好错误位移；应始终用已知前缀、flag 形态或 verify 证明。",
+    },
+    "known_prefix_shift": {
+        "applicable_length": "至少 3 个已知明文字母更可靠；越短越可能有多个候选 shift。",
+        "languages": "与语言无关，但只支持 ASCII 字母对齐。",
+        "false_positive_risks": "前缀猜测错误、密文不是 Caesar、非字母字符导致错位；必须检查一致性计数并重放。",
+    },
+    "vigenere_break": {
+        "applicable_length": "英语评分建议 >=150 个字母，稳妥 >=300；key_length 目前最多 20，短文本容易过拟合。",
+        "languages": "按英语字母频率和 score_text 评分；非英语文本不可靠。",
+        "false_positive_risks": "长 key_length 可以借噪声“拟合”出更好分数；每列样本太少时 Shift 可能错。应以列 IoC、已知前缀和 proof 复核。",
+    },
+    "vigenere_known_prefix": {
+        "applicable_length": "已知前缀至少覆盖多个 key 周期时可靠；覆盖不足会留下未定 key 位。",
+        "languages": "与语言无关，但 key/明文必须为 ASCII 字母。",
+        "false_positive_risks": "前缀猜测错误或覆盖不足时会有多个 key；应由完整 proof 重放并确认候选满足全部约束。",
+    },
+    "rail_fence": {
+        "applicable_length": "通常需要 >=25 个字母才能靠评分区分 rails；已知 rails 时可短。",
+        "languages": "换位不依赖语言，但仍保留原字符；评分语言面向英语。",
+        "false_positive_risks": "短文本上 rails 2-4 的候选分数容易接近；必须尝试有界 rails 并用已知格式/前缀验证。",
+    },
+    "substitution_solver": {
+        "applicable_length": "英语单表替换建议 >=150 个字母，>=250 更稳；<60 个字母通常不可靠。",
+        "languages": "启发式评分基于内置英语词表训练的 quadgram 与常见词命中；其他拉丁语言需调整统计表。",
+        "false_positive_risks": "局部最优、专有名词、数字/符号、短文本、非英语会产生貌似合理但错误的候选；结果带 heuristic_only，只能作为候选假设，不能作为精确交付的 proof。",
+    },
+    "score_text": {
+        "applicable_length": "相对排序用途；短文本方差大，建议 >=80 个字母再依赖趋势。",
+        "languages": "面向英语（含少量 COMMON_WORDS）；中文仅获得很弱的可打印/字符奖励。",
+        "false_positive_risks": "词表小、常见词偶然命中、可打印随机文本可能获得较高分；永远是排序启发式，绝不是正确性证明。",
+    },
+}
+
+
+def heuristic_guide(method: str | None = None) -> dict[str, object]:
+    """Return applicability limits and false-positive risks for heuristics."""
+    if method is not None:
+        key = str(method).strip().lower()
+        if key not in _HEURISTIC_GUIDE:
+            raise ValueError(f"未知启发式方法: {method!r}")
+        return {"method": key, **_HEURISTIC_GUIDE[key]}
+    return {
+        "methods": {
+            name: {"method": name, **info}
+            for name, info in _HEURISTIC_GUIDE.items()
+        },
+        "general_warning": "所有分数都是候选排序启发式；交付精确答案需要可重放 proof 或已知约束验证。",
+    }
+
+
+def _mean_column_index_of_coincidence(letters: list[str], length: int) -> float:
+    if length < 1 or len(letters) < length:
+        return 0.0
+    values = [
+        index_of_coincidence("".join(letters[index::length]))
+        for index in range(length)
+    ]
+    return round(sum(values) / len(values), 6)
+
+
+def classify_cipher(text: str, top: int = 6) -> dict[str, object]:
+    """Rank likely encodings/cipher families with explicit heuristic caveats."""
+    if not isinstance(text, str):
+        raise TypeError("text 必须是字符串")
+    value = text.strip()
+    if not value:
+        raise ValueError("text 不能为空")
+    fingerprints = fingerprint_text(value)
+    likely_encodings = list(fingerprints["likely_encodings"])  # type: ignore[arg-type]
+    letters = [char.lower() for char in value if char.lower() in ENGLISH_FREQ]
+    letters_count = len(letters)
+    ioc = index_of_coincidence(value)
+    base_score = score_text(value)
+    candidates: list[dict[str, object]] = []
+    warnings: list[str] = []
+
+    for operation in likely_encodings:
+        probe = fingerprints.get(operation)
+        preview = ""
+        if isinstance(probe, dict):
+            preview = str(probe.get("preview") or "")
+        elif operation == "reverse":
+            preview = value[::-1][:120]
+        candidates.append(
+            {
+                "cipher": operation,
+                "confidence": 0.85 if len(value) >= 12 else 0.6,
+                "evidence": ["fingerprint_text 判定存在可解码/反向改善特征"],
+                "preview": preview,
+                "applicability": heuristic_guide(
+                    "fingerprint_text"
+                ),
+            }
+        )
+
+    classical_allowed = not any(
+        operation not in {"reverse"} for operation in likely_encodings
+    )
+    if classical_allowed and letters_count:
+        if letters_count < 60:
+            warnings.append(
+                f"仅 {letters_count} 个 ASCII 字母：频率/IoC 分类和密码求解都不可靠。"
+            )
+        caesar_best = caesar_bruteforce(value, top=1)[0]
+        caesar_shift = int(caesar_best["shift"])
+        caesar_text = str(caesar_best["text"])
+        caesar_gain = float(caesar_best["score"]) - base_score
+        if is_flag_like(caesar_text) or caesar_gain > 0.8:
+            candidates.append(
+                {
+                    "cipher": "caesar",
+                    "confidence": 0.8 if caesar_gain > 2.0 or is_flag_like(caesar_text) else 0.55,
+                    "evidence": [
+                        f"候选位移 proof_shift={(-caesar_shift) % 26} 的英语评分变化 {caesar_gain:+.2f}",
+                        f"候选预览: {caesar_text[:80]}",
+                    ],
+                    "proof_shift": (-caesar_shift) % 26,
+                    "preview": caesar_text[:120],
+                    "applicability": heuristic_guide("caesar_bruteforce"),
+                }
+            )
+
+        atbash_text = atbash(value)
+        atbash_gain = score_text(atbash_text) - base_score
+        if is_flag_like(atbash_text) or atbash_gain > 0.8:
+            candidates.append(
+                {
+                    "cipher": "atbash",
+                    "confidence": 0.7 if atbash_gain > 1.5 or is_flag_like(atbash_text) else 0.5,
+                    "evidence": [
+                        f"Atbash 后英语评分变化 {atbash_gain:+.2f}",
+                        f"候选预览: {atbash_text[:80]}",
+                    ],
+                    "preview": atbash_text[:120],
+                    "applicability": heuristic_guide("fingerprint_text"),
+                }
+            )
+
+        period_limit = min(12, max(2, letters_count // 1))
+        period_iocs = {
+            length: _mean_column_index_of_coincidence(letters, length)
+            for length in range(2, period_limit + 1)
+        }
+        if period_iocs:
+            best_period, best_ioc = max(
+                period_iocs.items(), key=lambda item: (item[1], -item[0])
+            )
+            if letters_count >= 80 and best_ioc >= 0.055 and ioc < 0.060:
+                candidates.append(
+                    {
+                        "cipher": "vigenere",
+                        "confidence": 0.72 if best_ioc >= 0.058 else 0.55,
+                        "evidence": [
+                            f"周期 {best_period} 的平均列 IoC={best_ioc:.4f}，整体 IoC={ioc:.4f}",
+                        ],
+                        "suggested_key_length": best_period,
+                        "applicability": heuristic_guide("vigenere_break"),
+                    }
+                )
+            elif letters_count >= 80 and ioc < 0.050 and best_ioc >= 0.050:
+                warnings.append(
+                    f"整体 IoC={ioc:.4f} 偏低，但周期 {best_period} 列 IoC 仅 {best_ioc:.4f}；多表密码证据不足。"
+                )
+
+        if letters_count >= 30:
+            rail_candidates: list[tuple[int, str, float]] = []
+            for rails in range(2, min(8, letters_count) + 1):
+                decoded = rail_fence_decode(value, rails)
+                gain = score_text(decoded) - base_score
+                rail_candidates.append((rails, decoded, gain))
+            if rail_candidates:
+                best_rails, best_rail_text, best_rail_gain = max(
+                    rail_candidates, key=lambda item: (item[2], -item[0])
+                )
+                if best_rail_gain > 0.8 or is_flag_like(best_rail_text):
+                    candidates.append(
+                        {
+                            "cipher": "rail_fence",
+                            "confidence": 0.65 if best_rail_gain > 2.0 or is_flag_like(best_rail_text) else 0.45,
+                            "evidence": [
+                                f"rails={best_rails} 候选评分变化 {best_rail_gain:+.2f}",
+                                f"候选预览: {best_rail_text[:80]}",
+                            ],
+                            "proof_rails": best_rails,
+                            "preview": best_rail_text[:120],
+                            "applicability": heuristic_guide("rail_fence"),
+                        }
+                    )
+
+        if letters_count >= 60 and ioc >= 0.055:
+            candidates.append(
+                {
+                    "cipher": "substitution",
+                    "confidence": 0.7 if letters_count >= 120 else 0.5,
+                    "evidence": [
+                        f"整体 IoC={ioc:.4f} 接近英语单表替换；字母数={letters_count}",
+                    ],
+                    "applicability": heuristic_guide("substitution_solver"),
+                }
+            )
+        elif letters_count >= 60 and 0.045 <= ioc < 0.055:
+            warnings.append(
+                f"IoC={ioc:.4f} 处于单表/多表边界，不能仅凭频率区分单表替换与 Vigenere。"
+            )
+
+    if not candidates:
+        candidates.append(
+            {
+                "cipher": "unknown",
+                "confidence": 0.0,
+                "evidence": ["当前启发式没有足够特征；需要更多约束或人工假设。"],
+                "applicability": heuristic_guide("score_text"),
+            }
+        )
+    candidates.sort(key=lambda item: (-float(item["confidence"]), str(item["cipher"])))
+    limit = max(1, min(int(top), 12))
+    return {
+        "length": len(value),
+        "ascii_letters": letters_count,
+        "index_of_coincidence": ioc,
+        "likely_encodings": likely_encodings,
+        "candidates": candidates[:limit],
+        "warnings": warnings,
+        "notes": [
+            "分类结果是待验证假设；交付前请调用 proof helper 并用已知约束复核。",
+            "英语/拉丁字母启发式对中文、数字、短文本和人工构造分布可能失真。",
+        ],
+    }
+
+
+_SUBSTITUTION_QUADGRAM_PATH = Path(__file__).with_name("english_words.txt")
+_SUBSTITUTION_BOUNDARY = 26
+_SUBSTITUTION_QUADGRAM_ALPHABET = 27
+_SUBSTITUTION_QUADGRAM_TABLE: array | None = None
+_SUBSTITUTION_WORDLIST: tuple[str, ...] | None = None
+_SUBSTITUTION_WORDSET: set[str] | None = None
+
+
+def _substitution_wordlist() -> tuple[str, ...]:
+    global _SUBSTITUTION_WORDLIST
+    if _SUBSTITUTION_WORDLIST is not None:
+        return _SUBSTITUTION_WORDLIST
+    try:
+        words = [
+            line.strip().lower()
+            for line in _SUBSTITUTION_QUADGRAM_PATH.read_text(encoding="utf-8").splitlines()
+            if re.fullmatch(r"[a-z]+", line.strip().lower())
+        ]
+    except OSError:
+        words = []
+    if not words:
+        words = sorted(COMMON_WORDS)
+    _SUBSTITUTION_WORDLIST = tuple(words)
+    return _SUBSTITUTION_WORDLIST
+
+
+def _substitution_words() -> set[str]:
+    global _SUBSTITUTION_WORDSET
+    if _SUBSTITUTION_WORDSET is None:
+        _SUBSTITUTION_WORDSET = set(_substitution_wordlist())
+    return _SUBSTITUTION_WORDSET
+
+
+def _substitution_quadgram_table() -> array:
+    """Return an English quadgram log-likelihood table over a-z and space.
+
+    The bundled word list is in approximate frequency order (Google 10k),
+    which makes the weights meaningful without a large external dependency.
+    """
+    global _SUBSTITUTION_QUADGRAM_TABLE
+    if _SUBSTITUTION_QUADGRAM_TABLE is not None:
+        return _SUBSTITUTION_QUADGRAM_TABLE
+    words = _substitution_wordlist()
+    counts: Counter[int] = Counter()
+    total = 0.0
+    for rank, word in enumerate(words):
+        weight = 1.0 / math.sqrt(rank + 50.0)
+        units = [_SUBSTITUTION_BOUNDARY, *[ord(char) - 97 for char in word], _SUBSTITUTION_BOUNDARY]
+        for index in range(len(units) - 3):
+            code = 0
+            for value in units[index : index + 4]:
+                code = code * 27 + value
+            counts[code] += weight
+            total += weight
+    floor = math.log(0.01 / max(total, 1.0))
+    table = array("d", [floor]) * (27**4)
+    for code, count in counts.items():
+        table[code] = math.log(count / total)
+    _SUBSTITUTION_QUADGRAM_TABLE = table
+    return table
+
+
+def _substitution_stats(text: str) -> tuple[list[int], list[int]]:
+    letters = [ord(char) - 97 for char in text.lower() if char in string.ascii_lowercase]
+    counts = [0] * 26
+    for index in letters:
+        counts[index] += 1
+    return letters, counts
+
+
+def _substitution_quadgram_counts(text: str) -> list[tuple[int, int, int, int, float]]:
+    units: list[int] = []
+    in_word = False
+    for char in text.lower():
+        if char in string.ascii_lowercase:
+            if not units:
+                units.append(_SUBSTITUTION_BOUNDARY)
+            units.append(ord(char) - 97)
+            in_word = True
+        elif in_word:
+            units.append(_SUBSTITUTION_BOUNDARY)
+            in_word = False
+    if not units:
+        return []
+    if units[-1] != _SUBSTITUTION_BOUNDARY:
+        units.append(_SUBSTITUTION_BOUNDARY)
+    counts: Counter[tuple[int, int, int, int]] = Counter(
+        tuple(units[index : index + 4]) for index in range(len(units) - 3)
+    )
+    return [
+        (first, second, third, fourth, float(count))
+        for (first, second, third, fourth), count in counts.items()
+    ]
+
+
+def _substitution_score(
+    mapping: list[int],
+    quadgrams: list[tuple[int, int, int, int, float]],
+    tokens: list[tuple[int, ...]] | None = None,
+) -> float:
+    table = _substitution_quadgram_table()
+    score = 0.0
+    for first, second, third, fourth, count in quadgrams:
+        plain_first = mapping[first] if first < 26 else 26
+        plain_second = mapping[second] if second < 26 else 26
+        plain_third = mapping[third] if third < 26 else 26
+        plain_fourth = mapping[fourth] if fourth < 26 else 26
+        code = (
+            ((plain_first * 27 + plain_second) * 27 + plain_third) * 27
+            + plain_fourth
+        )
+        score += count * table[code]
+    if tokens:
+        words = _substitution_words()
+        lexicon_bonus = 0.0
+        for token in tokens:
+            candidate = "".join(chr(97 + mapping[index]) for index in token)
+            if candidate in words:
+                lexicon_bonus += 2.0 + 0.15 * len(candidate)
+        score += lexicon_bonus
+    return score
+
+
+def _substitution_tokens(text: str) -> list[tuple[int, ...]]:
+    tokens: list[tuple[int, ...]] = []
+    current: list[int] = []
+    for char in text.lower():
+        if char in string.ascii_lowercase:
+            current.append(ord(char) - 97)
+        elif current:
+            tokens.append(tuple(current))
+            current = []
+    if current:
+        tokens.append(tuple(current))
+    return tokens
+
+
+def _apply_substitution_list(text: str, mapping: list[int]) -> str:
+    output: list[str] = []
+    for char in text:
+        if char.isalpha() and char.isascii():
+            index = mapping[ord(char.lower()) - 97]
+            plain = chr(97 + index)
+            output.append(plain.upper() if char.isupper() else plain)
+        else:
+            output.append(char)
+    return "".join(output)
+
+
+def _substitution_locks(
+    cipher_letters: list[int],
+    known_prefixes: str | list[str] | tuple[str, ...] | None,
+) -> dict[int, int]:
+    locks: dict[int, int] = {}
+    for prefix in _normalise_prefixes(known_prefixes):
+        plain_letters = [
+            ord(char) - 97
+            for char in prefix.lower()
+            if char in string.ascii_lowercase
+        ]
+        if not plain_letters:
+            continue
+        if len(plain_letters) > len(cipher_letters):
+            raise ValueError("known_prefixes 的字母数超过密文字母数")
+        for cipher_letter, plain_letter in zip(cipher_letters, plain_letters):
+            if cipher_letter in locks and locks[cipher_letter] != plain_letter:
+                raise ValueError("known_prefixes 对同一密文字母给出了不同明文字母")
+            if plain_letter in locks.values():
+                other = next(
+                    index for index, value in locks.items() if value == plain_letter
+                )
+                if other != cipher_letter:
+                    raise ValueError("known_prefixes 要求两个密文字母映射到同一个明文字母")
+            locks[cipher_letter] = plain_letter
+    return locks
+
+
+def _frequency_substitution_mapping(
+    counts: list[int],
+    present: list[int],
+    locks: dict[int, int],
+) -> list[int]:
+    plain_by_frequency = sorted(
+        range(26), key=lambda index: (-ENGLISH_FREQ[chr(97 + index)], index)
+    )
+    cipher_by_frequency = sorted(
+        present, key=lambda index: (-counts[index], index)
+    )
+    mapping = [-1] * 26
+    for cipher_index, plain_index in locks.items():
+        mapping[cipher_index] = plain_index
+    used_plain = set(locks.values())
+    remaining_cipher = [
+        index for index in cipher_by_frequency if index not in locks
+    ]
+    remaining_plain = [
+        index for index in plain_by_frequency if index not in used_plain
+    ]
+    for cipher_index, plain_index in zip(remaining_cipher, remaining_plain):
+        mapping[cipher_index] = plain_index
+    fallback_cipher = [index for index in range(26) if mapping[index] == -1]
+    fallback_plain = [index for index in range(26) if index not in mapping]
+    for cipher_index, plain_index in zip(fallback_cipher, fallback_plain):
+        mapping[cipher_index] = plain_index
+    return mapping
+
+
+def solve_substitution(
+    text: str,
+    *,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    iterations: int = 6000,
+    restarts: int = 8,
+    top: int = 3,
+    seed: int = 0,
+) -> dict[str, object]:
+    """Heuristically solve a monoalphabetic substitution cipher.
+
+    This is a simulated-annealing search over an English quadgram model built
+    from a bundled frequency-ordered word list.  Its score is a ranking
+    heuristic, not proof of correctness; every candidate is marked
+    ``heuristic_only``.  Supply known prefix/plaintext constraints whenever
+    they exist.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text 必须是字符串")
+    value = text.strip()
+    if not value:
+        raise ValueError("text 不能为空")
+    cipher_letters, counts = _substitution_stats(value)
+    quadgrams = _substitution_quadgram_counts(value)
+    tokens = _substitution_tokens(value)
+    letter_count = len(cipher_letters)
+    if letter_count < 2:
+        raise ValueError("至少需要两个 ASCII 字母")
+    present = [index for index, count in enumerate(counts) if count]
+    locks = _substitution_locks(cipher_letters, known_prefixes)
+    locked_cipher = set(locks)
+    unlocked = [index for index in present if index not in locked_cipher]
+    if len(unlocked) < 2:
+        raise ValueError("可交换的密文字母不足两个；请提供更少的已知前缀")
+    iterations = max(1, min(int(iterations), 50000))
+    restarts = max(1, min(int(restarts), 12))
+    top = max(1, min(int(top), 10))
+    frequency_mapping = _frequency_substitution_mapping(counts, present, locks)
+    results: list[tuple[float, list[int], str]] = []
+    for restart in range(restarts):
+        rng = random.Random(int(seed) + restart * 7919)
+        mapping = frequency_mapping.copy()
+        if restart:
+            values = [mapping[index] for index in unlocked]
+            rng.shuffle(values)
+            for cipher_index, plain_index in zip(unlocked, values):
+                mapping[cipher_index] = plain_index
+        current_score = _substitution_score(mapping, quadgrams, tokens)
+        best_mapping = mapping.copy()
+        best_score = current_score
+        start_temperature = 45.0
+        end_temperature = 0.05
+        for step in range(iterations):
+            left, right = rng.sample(unlocked, 2)
+            mapping[left], mapping[right] = mapping[right], mapping[left]
+            proposed_score = _substitution_score(mapping, quadgrams, tokens)
+            delta = proposed_score - current_score
+            temperature = start_temperature * (
+                (end_temperature / start_temperature) ** (step / max(1, iterations - 1))
+            )
+            if delta >= 0 or rng.random() < math.exp(delta / max(temperature, 1e-9)):
+                current_score = proposed_score
+                if current_score > best_score:
+                    best_score = current_score
+                    best_mapping = mapping.copy()
+            else:
+                mapping[left], mapping[right] = mapping[right], mapping[left]
+
+        candidate_mapping = best_mapping.copy()
+        candidate_score = best_score
+        improved = True
+        while improved:
+            improved = False
+            for index, left in enumerate(unlocked):
+                for right in unlocked[index + 1:]:
+                    probe = candidate_mapping.copy()
+                    probe[left], probe[right] = probe[right], probe[left]
+                    score = _substitution_score(probe, quadgrams, tokens)
+                    if score > candidate_score + 1e-9:
+                        candidate_mapping = probe
+                        candidate_score = score
+                        improved = True
+        candidate_text = _apply_substitution_list(value, candidate_mapping)
+        results.append((candidate_score, candidate_mapping, candidate_text))
+
+    def length_quality(item: tuple[float, list[int], str]) -> float:
+        mapping_score, _, candidate_text = item
+        tokens = re.findall(r"[a-z]+", candidate_text.lower())
+        common = sum(1 for token in tokens if token in COMMON_WORDS)
+        return (
+            mapping_score
+            + 0.35 * score_text(candidate_text)
+            + 4.0 * min(common, 20)
+        )
+
+    results.sort(key=length_quality, reverse=True)
+    unique: list[dict[str, object]] = []
+    seen: set[str] = set()
+    warnings: list[str] = []
+    if letter_count < 60:
+        warnings.append(
+            f"仅 {letter_count} 个字母：单表替换求解通常不可靠，只能作为候选假设。"
+        )
+    for mapping_score, mapping, candidate_text in results:
+        if candidate_text in seen:
+            continue
+        seen.add(candidate_text)
+        evidence = _constraint_evidence(
+            candidate_text, known_prefixes, known_plaintexts
+        )
+        normalized = {
+            chr(97 + cipher_index).upper(): chr(97 + plain_index).upper()
+            for cipher_index, plain_index in enumerate(mapping)
+        }
+        envelope = _proof_envelope(
+            candidate=candidate_text,
+            ciphertext=value,
+            kind="substitution",
+            parameters={"mapping": normalized},
+            known_prefixes=known_prefixes,
+            known_plaintexts=known_plaintexts,
+            heuristic_only=True,
+        )
+        constraints_matched = evidence.get("verified") is True
+        confidence = "medium" if constraints_matched and letter_count >= 60 else "low"
+        unique.append(
+            {
+                **envelope,
+                "heuristic_only": True,
+                "confidence": confidence,
+                "mapping_score": round(mapping_score, 4),
+                "quality": round(length_quality((mapping_score, mapping, candidate_text)), 4),
+                "score": score_text(candidate_text),
+                "decryption_mapping": normalized,
+                "notes": [
+                    "候选由英语 quadgram/词表启发式搜索产生；高分不等于正确。",
+                    "已知前缀只确认局部映射，不能证明整段明文；此结果必须标记为启发式候选。",
+                    "交付精确 flag/明文前需独立已知约束或额外的 runtime 验证；否则只能给 partial。",
+                ],
+            }
+        )
+        if len(unique) >= top:
+            break
+    if not unique:
+        raise ValueError("无法生成单表替换候选")
+    return {
+        "method": "substitution_solver",
+        "heuristic_only": True,
+        "status": "candidate_only",
+        "length_letters": letter_count,
+        "known_prefixes": _normalise_prefixes(known_prefixes),
+        "known_plaintexts": _normalise_prefixes(known_plaintexts),
+        "candidates": unique,
+        "warnings": warnings,
+        "applicability": heuristic_guide("substitution_solver"),
+        "general_warning": "求解器只给排序假设；其 proof 只证明映射变换可重放，不证明语义正确。",
+    }
 
 
 def identify_hash(value: str) -> list[str]:
@@ -1540,19 +2429,32 @@ __all__ = [
     "atbash",
     "bytes_to_long",
     "caesar_bruteforce",
+    "classify_cipher",
     "decode_candidates",
     "extended_gcd",
+    "extract_clues",
     "factor_trial",
     "fermat_factor",
+    "fingerprint_text",
     "frequency",
+    "heuristic_guide",
     "identify_hash",
     "index_of_coincidence",
     "integer_nth_root",
     "is_probable_prime",
+    "known_plaintext_candidates",
+    "known_prefix_shift",
     "long_to_bytes",
     "modinv",
     "morse_decode",
     "morse_encode",
+    "proof_atbash",
+    "proof_caesar",
+    "proof_encoding_chain",
+    "proof_rail_fence",
+    "proof_substitution",
+    "proof_vigenere",
+    "recursive_decode",
     "rail_fence_decode",
     "rail_fence_encode",
     "repeating_key_xor",
@@ -1562,8 +2464,11 @@ __all__ = [
     "rsa_small_e",
     "rsa_wiener",
     "score_text",
+    "solve_substitution",
+    "verify_candidate",
     "vigenere",
     "vigenere_break",
+    "vigenere_known_prefix",
     "xor_bytes",
     "xor_single_byte",
 ]
