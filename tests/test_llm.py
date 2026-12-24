@@ -6,7 +6,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from hb_agent.llm import LLMClient, ModelError
+from hb_agent.llm import ContextOverflowError, LLMClient, ModelError
 from hb_agent.redact import Redactor
 
 
@@ -51,6 +51,17 @@ class _Handler(BaseHTTPRequestHandler):
             body = {
                 "error": {
                     "message": "Model Not Exist",
+                    "type": "invalid_request_error",
+                }
+            }
+        elif type(self).mode == "context_overflow":
+            status = 400
+            body = {
+                "error": {
+                    "message": (
+                        "This model's maximum context length is 8192 tokens. "
+                        "Please reduce the length of the messages."
+                    ),
                     "type": "invalid_request_error",
                 }
             }
@@ -134,6 +145,13 @@ class LLMClientTests(unittest.TestCase):
         with self.assertRaises(ModelError):
             client.chat([], [], deadline=time.monotonic() - 1.0)
         self.assertEqual(_Handler.calls, 0)
+
+    def test_context_overflow_raises_specific_error_without_retry(self) -> None:
+        _Handler.mode = "context_overflow"
+        client = LLMClient(self.baseurl, "secret-key", Redactor(["secret-key"]))
+        with self.assertRaises(ContextOverflowError):
+            client.chat([], [])
+        self.assertEqual(_Handler.calls, 1)
 
     def test_empty_tools_are_omitted_from_payload(self) -> None:
         _Handler.mode = "normal"

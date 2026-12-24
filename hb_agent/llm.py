@@ -14,6 +14,10 @@ class ModelError(Exception):
     pass
 
 
+class ContextOverflowError(ModelError):
+    """The provider rejected the request because the prompt was too long."""
+
+
 def _default_model(base_url: str) -> str:
     host = (urlsplit(base_url).hostname or "").lower()
     if host == "api.deepseek.com" or host.endswith(".deepseek.com"):
@@ -31,6 +35,39 @@ _MODEL_FIELD_REJECTED = (
     "unexpected keyword",
     "unrecognized request argument",
     "unknown parameter",
+)
+
+_CONTEXT_OVERFLOW_MARKERS = (
+    "context length",
+    "context_length",
+    "context window",
+    "context_window",
+    "context limit",
+    "context size",
+    "maximum context",
+    "max context",
+    "maximum number of tokens",
+    "maximum prompt length",
+    "maximum input length",
+    "prompt token",
+    "token count",
+    "too many tokens",
+    "token limit",
+    "tokens exceeded",
+    "reduce the length",
+    "reduce the number of tokens",
+    "prompt is too long",
+    "input is too long",
+    "request too large",
+    "payload too large",
+    "上下文超限",
+    "上下文长度",
+    "上下文过长",
+    "最大上下文",
+    "超过上下文",
+    "提示词过长",
+    "输入过长",
+    "上下文窗口",
 )
 
 
@@ -123,6 +160,16 @@ class LLMClient:
             if response.status_code >= 400:
                 body = self.redactor.text(response.text[:2000])
                 lower = body.lower()
+                if response.status_code in {400, 413} and (
+                    response.status_code == 413
+                    or any(marker in lower for marker in _CONTEXT_OVERFLOW_MARKERS)
+                ):
+                    raise ContextOverflowError(
+                        self.redactor.text(
+                            f"模型请求失败: HTTP {response.status_code}: {body}"
+                            "（上下文超出模型限制，可压缩历史后重试）"
+                        )
+                    )
                 if (
                     response.status_code == 429
                     and (

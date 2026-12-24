@@ -2981,7 +2981,13 @@ WEB_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "max_chars": {
                         "type": "integer",
-                        "description": "返回正文最大字符数，1000-30000，默认 12000",
+                        "description": "返回正文最大字符数，1000-20000，默认 12000",
+                    },
+                    "as_of": {
+                        "type": "string",
+                        "description": (
+                            "可选，YYYY-MM-DD 截止日期；需要历史口径或快照时传入"
+                        ),
                     },
                 },
                 "required": ["url"],

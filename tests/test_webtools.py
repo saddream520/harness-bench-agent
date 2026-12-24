@@ -349,6 +349,12 @@ class WebToolTests(unittest.TestCase):
         names = {item["function"]["name"] for item in TOOL_SCHEMAS}
         self.assertIn("web_search", names)
         self.assertIn("web_fetch", names)
+        web_fetch = next(
+            item for item in TOOL_SCHEMAS if item["function"]["name"] == "web_fetch"
+        )
+        properties = web_fetch["function"]["parameters"]["properties"]
+        self.assertIn("as_of", properties)
+        self.assertIn("1000-20000", properties["max_chars"]["description"])
 
     def test_search_toutiao_local_engine(self) -> None:
         client = WebClient()

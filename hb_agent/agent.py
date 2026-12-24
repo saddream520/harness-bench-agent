@@ -7,13 +7,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .attachments import build_initial_content
+from .context import ContextPolicy, compact_messages, estimate_messages_tokens
 from .contract import build_result, parse_structured_final
 from .evidence import (
     answer_needs_commitment_review,
     arbitrate_final_answer,
     commitment_review_enabled,
 )
-from .llm import LLMClient, ModelError
+from .llm import ContextOverflowError, LLMClient, ModelError
 from .prompt import build_system_prompt, initial_user_message
 from .tools import (
     TOOL_SCHEMAS,
@@ -143,6 +144,7 @@ class Agent:
         time_budget: float | None = None,
         final_reserve: float | None = None,
         clock: Callable[[], float] | None = None,
+        context_policy: ContextPolicy | None = None,
     ) -> None:
         self.prompt = prompt
         self.llm = llm
@@ -152,6 +154,7 @@ class Agent:
         self.log = log or (lambda _message: None)
         self._clock = clock or time.monotonic
         self._started_at = self._clock()
+        self.context = context_policy or ContextPolicy.from_env()
         if time_budget is None:
             time_budget = _env_float(
                 "HB_TIME_BUDGET",
@@ -214,6 +217,66 @@ class Agent:
         if callable(getter):
             return getter()
         return TOOL_SCHEMAS
+
+    def _fit_context(
+        self,
+        target_tokens: int | None = None,
+    ) -> tuple[int, int, int]:
+        before = estimate_messages_tokens(self.messages)
+        target = (
+            self.context.target_tokens
+            if target_tokens is None
+            else max(1, int(target_tokens))
+        )
+        if target_tokens is None and before <= self.context.token_limit:
+            return 0, before, before
+        changed, after = compact_messages(
+            self.messages,
+            target,
+            keep_recent=self.context.keep_recent_tool_messages,
+        )
+        if changed:
+            self.log(
+                f"[上下文] 估算 {before} → {after} tokens，"
+                f"压缩 {changed} 条历史消息"
+            )
+        return changed, before, after
+
+    def _chat_with_context(
+        self,
+        *,
+        deadline: float | None,
+        timeout: float | None = None,
+        max_attempts: int = 3,
+        step: int | None = None,
+    ) -> dict[str, Any]:
+        self._fit_context()
+        recovery_attempts = 0
+        while True:
+            try:
+                return self.llm.chat(
+                    self.messages,
+                    self._tool_schemas(),
+                    timeout=timeout,
+                    deadline=deadline,
+                    max_attempts=max_attempts if recovery_attempts == 0 else 1,
+                )
+            except ContextOverflowError:
+                recovery_attempts += 1
+                if recovery_attempts > 2:
+                    raise
+                if deadline is not None and deadline - self._clock() <= 1.0:
+                    raise
+                before = estimate_messages_tokens(self.messages)
+                target = self.context.overflow_target(before)
+                changed, _, after = self._fit_context(target)
+                if not changed:
+                    raise
+                prefix = f"[step {step}] " if step is not None else ""
+                self.log(
+                    f"{prefix}上下文超限，压缩历史后重试（估算 {before} → "
+                    f"{after} tokens）"
+                )
 
     def _auto_candidates(self) -> list[tuple[Path, str]]:
         return auto_output_candidates(
@@ -316,12 +379,11 @@ class Agent:
             }
         )
         try:
-            message = self.llm.chat(
-                self.messages,
-                self._tool_schemas(),
+            message = self._chat_with_context(
                 timeout=max(1.0, remaining - 1.0),
                 deadline=self.deadline - 0.5,
                 max_attempts=1,
+                step=step,
             )
         except ModelError as exc:
             self.log(f"[step {step}] 强制收尾模型调用失败: {exc}")
@@ -387,10 +449,9 @@ class Agent:
                 self.log(f"[step {step}] 时间预算耗尽，停止执行")
                 break
             try:
-                message = self.llm.chat(
-                    self.messages,
-                    self._tool_schemas(),
+                message = self._chat_with_context(
                     deadline=self.final_deadline,
+                    step=step,
                 )
             except ModelError as exc:
                 if self._remaining_to_final() <= 0 and self._remaining_to_deadline() > 2.0:
@@ -461,11 +522,34 @@ class Agent:
                     "tool_calls": normalized_calls,
                 }
             )
+            executed_calls = 0
+            call_limit = self.context.max_tool_calls_per_step
             for name, call_id, args, parse_error in parsed_calls:
                 if name == "finish" and parse_error is None:
                     self._finish(args)
                     self.log(f"[step {step}] finish 工具已接收最终结果")
                     break
+                if executed_calls >= call_limit:
+                    result = (
+                        f"工具错误: 单轮最多执行 {call_limit} 个工具调用，"
+                        "本调用未执行；请合并或减少调用后继续。"
+                    )
+                    self.trace.tool(
+                        name,
+                        _trace_arguments(args, parse_error)
+                        if parse_error or name == "finish"
+                        else (args if isinstance(args, dict) else {}),
+                        result,
+                    )
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": result,
+                        }
+                    )
+                    continue
+                executed_calls += 1
                 if name == "finish":
                     result = f"finish 参数错误: {parse_error}"
                     self.trace.tool(

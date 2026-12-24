@@ -445,7 +445,7 @@ class Toolbox:
             arguments.get("max_chars"),
             default=12_000,
             low=1_000,
-            high=30_000,
+            high=MAX_TOOL_OUTPUT,
             label="max_chars",
         )
         as_of = arguments.get("as_of")

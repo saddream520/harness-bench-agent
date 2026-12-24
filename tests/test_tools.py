@@ -20,6 +20,8 @@ class _StubWeb:
         self.search_calls = 0
         self.fetch_calls = 0
         self.fail = False
+        self.last_max_chars: int | None = None
+        self.last_as_of: str | None = None
 
     def search(self, query: str, max_results: int) -> str:
         self.search_calls += 1
@@ -39,8 +41,15 @@ class _StubWeb:
             ensure_ascii=False,
         )
 
-    def fetch(self, url: str, max_chars: int) -> str:
+    def fetch(
+        self,
+        url: str,
+        max_chars: int,
+        as_of: str | None = None,
+    ) -> str:
         self.fetch_calls += 1
+        self.last_max_chars = max_chars
+        self.last_as_of = as_of
         if self.fail:
             raise RuntimeError("403 blocked")
         return json.dumps(
@@ -49,6 +58,8 @@ class _StubWeb:
                 "status": 200,
                 "source": "direct",
                 "content": "示例正文",
+                "max_chars": max_chars,
+                "as_of": as_of,
             },
             ensure_ascii=False,
         )
@@ -149,6 +160,24 @@ class ToolTests(unittest.TestCase):
             )
         self.assertEqual(web.fetch_calls, 1)
         self.assertIn("已抓取失败", str(context.exception))
+
+    def test_web_fetch_forwards_as_of_and_aligns_output_cap(self) -> None:
+        web = _StubWeb()
+        self.toolbox.web = web  # type: ignore[assignment]
+        result = json.loads(
+            self.toolbox.execute(
+                "web_fetch",
+                {
+                    "url": "https://example.com/article",
+                    "max_chars": 30_000,
+                    "as_of": " 2026-12-09 ",
+                },
+            )
+        )
+        self.assertEqual(web.last_as_of, "2026-12-09")
+        self.assertEqual(web.last_max_chars, 20_000)
+        self.assertEqual(result["max_chars"], 20_000)
+        self.assertEqual(result["as_of"], "2026-12-09")
 
     def test_expired_deadline_blocks_network_tool(self) -> None:
         web = _StubWeb()
