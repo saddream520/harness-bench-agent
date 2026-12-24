@@ -7,8 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from hb_agent.connectors import ConnectorRegistry
 from hb_agent.platform_registry import PlatformRegistry
 from hb_agent.runtime import build_runtime
+from hb_agent.skills import SkillRegistry
 from hb_agent.tool_registry import build_tool_schemas
 from hb_agent.tools import Toolbox
 
@@ -106,6 +108,57 @@ print("import-ok")
                 toolbox.tool_schemas(),
                 build_tool_schemas(registry),
             )
+
+    def test_runtime_injects_skill_metadata_and_loads_body_on_demand(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cwd = Path(temp_dir)
+            skill_root = cwd / "skills"
+            skill_dir = skill_root / "demo_skill"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "skill.json").write_text(
+                json.dumps(
+                    {
+                        "name": "demo_skill",
+                        "version": "1.0.0",
+                        "description": "Demo skill metadata",
+                        "when_to_use": "When the demo skill is needed",
+                        "permissions": ["local_python"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (skill_dir / "SKILL.md").write_text(
+                "BODY-SECRET-DEMO",
+                encoding="utf-8",
+            )
+            registry = SkillRegistry.discover([skill_root])
+            runtime = build_runtime(
+                cwd,
+                skill_registry=registry,
+                connector_registry=ConnectorRegistry(),
+            )
+            names = {
+                schema["function"]["name"]
+                for schema in runtime.tool_schemas
+            }
+            self.assertIn("load_skill", names)
+            self.assertIn("demo_skill", runtime.system_prompt)
+            self.assertIn("Demo skill metadata", runtime.system_prompt)
+            self.assertNotIn("BODY-SECRET-DEMO", runtime.system_prompt)
+            self.assertEqual(
+                runtime.manifest["skills"],
+                [
+                    {
+                        "name": "demo_skill",
+                        "version": "1.0.0",
+                        "permissions": ["local_python"],
+                    }
+                ],
+            )
+            raw = runtime.toolbox.execute("load_skill", {"name": "demo_skill"})
+            loaded = json.loads(raw)
+            self.assertEqual(loaded["body"], "BODY-SECRET-DEMO")
+            self.assertFalse(loaded["permissions_enforced"])
 
 
 if __name__ == "__main__":

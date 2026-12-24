@@ -74,6 +74,14 @@ def main(argv: list[str] | None = None) -> int:
         trace = _make_trace(cwd, redactor)
         llm = LLMClient(args.baseurl, args.key, redactor)
         runtime = build_runtime(cwd)
+        log(
+            "运行清单: "
+            + json.dumps(
+                runtime.manifest,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
         agent = Agent(
             prompt=args.prompt,
             llm=llm,

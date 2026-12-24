@@ -6,6 +6,9 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+build/
+dist/
+*.egg-info/
 hb_trace_*.jsonl
 _bench_strings*.txt
 ~$*

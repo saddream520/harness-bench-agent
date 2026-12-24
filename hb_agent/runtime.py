@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .connectors import ConnectorRegistry
 from .history import HistoryResolver
 from .platform_registry import PlatformRegistry
 from .prompt import build_system_prompt
 from .research import ResearchEngine
-from .tool_registry import build_tool_schemas, tool_names
+from .skills import SkillRegistry
+from .tool_registry import tool_names
 from .tools import Toolbox
 from .webtools import WebClient
 
@@ -23,6 +25,8 @@ class Runtime:
     system_prompt: str
     tool_schemas: list[dict[str, Any]]
     manifest: dict[str, Any]
+    skill_registry: SkillRegistry
+    connector_registry: ConnectorRegistry
 
 
 def _digest(value: Any) -> str:
@@ -35,12 +39,28 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def build_runtime(cwd: Path, allow_outside: bool = False) -> Runtime:
+def build_runtime(
+    cwd: Path,
+    allow_outside: bool = False,
+    *,
+    skill_registry: SkillRegistry | None = None,
+    connector_registry: ConnectorRegistry | None = None,
+) -> Runtime:
     """Assemble the built-in agent components explicitly at the application boundary."""
     web = WebClient()
     platform_registry = PlatformRegistry.default(web)
     research = ResearchEngine(web)
     history = HistoryResolver(web, platform_registry)
+    skills = (
+        skill_registry
+        if skill_registry is not None
+        else SkillRegistry.from_environment()
+    )
+    connectors = (
+        connector_registry
+        if connector_registry is not None
+        else ConnectorRegistry.from_environment()
+    )
     toolbox = Toolbox(
         cwd,
         allow_outside,
@@ -48,9 +68,14 @@ def build_runtime(cwd: Path, allow_outside: bool = False) -> Runtime:
         research=research,
         platform_registry=platform_registry,
         history=history,
+        skill_registry=skills,
+        connector_registry=connectors,
     )
-    system_prompt = build_system_prompt(platform_registry.prompt_guidance())
-    schemas = build_tool_schemas(platform_registry)
+    system_prompt = build_system_prompt(
+        platform_registry.prompt_guidance(),
+        skills.prompt_guidance(),
+    )
+    schemas = toolbox.tool_schemas()
     capabilities = platform_registry.capabilities()
     platforms = [
         {
@@ -67,6 +92,10 @@ def build_runtime(cwd: Path, allow_outside: bool = False) -> Runtime:
         "system": py_platform.system(),
         "tool_names": sorted(tool_names(schemas)),
         "platform_actions": platforms,
+        "skills": skills.manifest(),
+        "skill_errors": list(skills.errors),
+        "connectors": connectors.manifest(),
+        "connector_errors": list(connectors.errors),
         "tool_schema_sha256": _digest(schemas),
         "system_prompt_sha256": hashlib.sha256(
             system_prompt.encode("utf-8")
@@ -77,4 +106,6 @@ def build_runtime(cwd: Path, allow_outside: bool = False) -> Runtime:
         system_prompt=system_prompt,
         tool_schemas=schemas,
         manifest=manifest,
+        skill_registry=skills,
+        connector_registry=connectors,
     )

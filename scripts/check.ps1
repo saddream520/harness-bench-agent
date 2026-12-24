@@ -10,18 +10,35 @@ Set-Location -LiteralPath $root
 . (Join-Path $PSScriptRoot "_python.ps1")
 $python = Resolve-ProjectPython -ProjectRoot $root
 
+function Invoke-NativeChecked {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Action,
+        [Parameter(Mandatory = $true)][string]$FailureMessage
+    )
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Action
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($code -ne 0) {
+        throw $FailureMessage
+    }
+}
+
 Write-Host "[1/3] 编译检查..."
-& $python -m compileall -q hb_agent scripts tests
-if ($LASTEXITCODE -ne 0) {
-    throw "compileall 未通过。"
+Invoke-NativeChecked -FailureMessage "compileall 未通过。" -Action {
+    & $python -m compileall -q hb_agent scripts tests
 }
 
 if (-not $SkipUnitTests) {
     Write-Host "[2/3] 运行单元测试..."
     $env:PYTHONPATH = $root
-    & $python -m unittest discover -s tests -t . -q
-    if ($LASTEXITCODE -ne 0) {
-        throw "单元测试未通过。"
+    Invoke-NativeChecked -FailureMessage "单元测试未通过。" -Action {
+        & $python -m unittest discover -s tests -t . -q
     }
 }
 
@@ -33,9 +50,8 @@ if (-not $SkipSelftest) {
         $agentArgs = @("--agent", $agent)
     }
     foreach ($scenario in @("hello", "history", "platform")) {
-        & $python (Join-Path $PSScriptRoot "selftest.py") --scenario $scenario @agentArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "selftest 未通过：$scenario"
+        Invoke-NativeChecked -FailureMessage "selftest 未通过：$scenario" -Action {
+            & $python (Join-Path $PSScriptRoot "selftest.py") --scenario $scenario @agentArgs
         }
     }
 }

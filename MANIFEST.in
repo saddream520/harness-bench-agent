@@ -1,0 +1,2 @@
+recursive-include hb_agent/skills_data *
+global-exclude __pycache__ *.py[cod]

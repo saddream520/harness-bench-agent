@@ -11,6 +11,7 @@
 - 支持通用历史统计推导（`history`）：时点回溯、期间聚合、覆盖缺口检查、证据冲突检测、平台当前观测接入与独立的历史证据收集接口；
 - 支持统一平台访问（`platform`）：通过共享注册层查看平台能力、定位候选对象、读取公开结构化指标，并统一返回歧义、鉴权、限流和不支持等状态；
 - 支持证据仲裁与结论承诺：按主体/属性/口径/时间分桶证据，有最佳候选时先给结论，并在收尾前审查过度保守的草稿；
+- 支持本地受信任 skills 与 connectors 的最小扩展机制：技能只注册元数据并用 `load_skill` 按需读取正文/资源，connector 需显式启用；内置 `cryptanalysis` 密码学/破译流程与标准库工具集；
 - 内置 180s 评测时间预算：临近截止停止工具、预留时间强制收尾，避免无结果超时；
 - 工具结果缓存、按 URL/参数隔离的抓取失败冷却与按搜索入口/目标域名隔离的 Jina 熔断，避免同一请求或坏路径反复消耗时间；
 - Agent trace 默认写到任务工作目录之外，并提供隔离的评测运行脚本；
@@ -52,6 +53,9 @@ hb_agent/               Agent 核心包
   attachments.py        prompt 图片识别、下载与多模态内容构造
   prompt.py             系统提示词
   runtime.py            主入口的显式依赖装配与运行时 manifest
+  skills.py             本地技能发现、元数据与按需正文/资源加载
+  connectors.py         本地 connector 清单发现、显式启用与工具调用
+  skills_data/          内置技能数据（cryptanalysis）
   main.py               入口与最终结果输出
 launcher.c              原生 Windows 启动器源码
 hb-agent.exe            编译后的启动器（评测入口）
@@ -69,6 +73,7 @@ harness-bench.exe       Harness Bench 评测 CLI
 pyproject.toml          包元数据与可选依赖分组
 requirements.lock       已验证依赖版本锁
 requirements.txt        完整依赖安装入口（引用 lock）
+MANIFEST.in             包数据清单（包含内置技能文件）
 ```
 
 ## 环境要求
@@ -104,6 +109,9 @@ python -m pip install -e ".[office]" -c requirements.lock
 | `HB_TRACE_DIR` | 空（使用 `%TEMP%\hb_agent_traces`） | Agent trace 输出目录；不能位于任务工作目录内，否则自动回退到系统临时目录 |
 | `HB_PROTECTED_PATHS` | 空 | 额外禁止读取、写入、扫描和输出的工作目录路径；相对路径基于任务工作目录解析，多个路径用 `os.pathsep` 或换行分隔。`题目调用轨迹/` 和当前 trace 始终受保护 |
 | `HB_PYTHON` | 空 | `hb-agent.exe` 启动器使用的 Python 解释器；未设置时先查启动器同目录 `.venv\Scripts\python.exe`，再查 `PATH` |
+| `HB_SKILLS_DIRS` | 空 | 额外的本地技能根目录，多个目录用 `os.pathsep` 分隔；内置 `hb_agent/skills_data` 始终加载。启动时只读取元数据，正文在模型调用 `load_skill` 时才读取 |
+| `HB_CONNECTORS_DIRS` | 空 | 本地 connector 根目录，多个目录用 `os.pathsep` 分隔；只扫描清单，发现阶段不导入或执行入口代码 |
+| `HB_CONNECTORS` | 空 | 明确启用的 connector 名称（逗号分隔）；只有列出的 connector 才会导入入口并暴露其工具 |
 | `HB_ANYSEARCH_URL` | `https://api.anysearch.com/v1/search` | AnySearch 搜索接口地址 |
 | `HB_ANYSEARCH_KEY` | 空 | 可选 AnySearch API Key；配置后避免免费额度限制 |
 | `HB_TAVILY_API_KEY` | 空 | Tavily Search API Key，也兼容 `TAVILY_API_KEY`；配置后 `web_search` 默认优先使用 Tavily，`research` 只对前两条查询调度，未配置时默认关闭 |
@@ -139,7 +147,7 @@ python -m pip install -e ".[office]" -c requirements.lock
 python -m unittest discover -s tests -t . -v
 ```
 
-当前测试集共 213 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
+当前测试集共 232 个测试，覆盖时间预算/强制收尾、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、本地技能元数据/懒加载/资源访问保护、connector 清单发现/显式启用/工具冲突检查、内置 `cryptanalysis` 技能与 `crypto_kit` 工具集、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
 
 运行端到端自测（自动启动 mock 网关并在临时目录执行 Agent）：
 
@@ -233,7 +241,8 @@ python -m hb_agent --baseurl "https://<模型网关>/v1" --key "<临时凭据>" 
 ## 设计说明
 
 - **为什么自研轻量循环**：现成 Agent 框架通常自带模型配置、交互式状态和额外出网行为，难以严格满足六参数调用、非流式请求、唯一结果标记和密钥脱敏要求。当前实现是纯 Python 的轻量工具循环，行为可控，便于针对评测契约调整。
-- **运行期装配与扩展边界**：`runtime.py` 是主入口的默认装配层，显式构造 Web 客户端、平台注册表、检索、历史、工具箱、system prompt 和 tool schema；`tool_registry.py` 只负责基础 schema 与按当前注册表动态追加平台 schema。模块导入时不再创建默认注册表或默认 prompt，`Agent` 可接收显式 prompt/schema，`Toolbox` 可注入依赖；当前默认平台适配器仍全部启用。本阶段只装配仓库内本地受信任组件，未实现外部 skill/connector 自动加载。
+- **运行期装配与扩展边界**：`runtime.py` 是主入口的默认装配层，显式构造 Web 客户端、平台注册表、检索、历史、工具箱、技能注册表、connector 注册表、system prompt 和 tool schema；`tool_registry.py` 负责基础 schema、平台 schema 以及技能/connector schema 的合并和重名检查。模块导入时不再创建默认注册表或默认 prompt，`Agent` 可接收显式 prompt/schema，`Toolbox` 可注入依赖；当前默认平台适配器仍全部启用。技能启动时只从仓库内置位置和 `HB_SKILLS_DIRS` 读取元数据，正文与资源在 `load_skill` 时按需读取；connector 只扫描清单，只有 `HB_CONNECTORS` 显式列出的名称才导入 `entrypoint` 并注册工具。当前信任边界仅限调用方自己放置的本地受信任目录，`permissions` 字段仅展示、不强制执行；已显式启用的 connector 代码与技能脚本仍通过 `run_python` 在同一进程权限下运行。正式入口策略和平台默认加载策略尚未决策。
+- **本地技能与 connector 最小协议**：技能目录包含 `skill.json`（`name` 必须与目录名一致，另有 `version`、`description`、`when_to_use`、`permissions`）和 `SKILL.md`，正文不进入启动时的系统提示，只能通过 `load_skill(name, resource?)` 读取，资源路径限制在技能目录内且禁止直接读取元数据或正文。内置技能 `cryptanalysis` 提供编码/古典密码/XOR/哈希识别/RSA 数论攻击流程，其 `scripts/crypto_kit.py` 只依赖标准库，由模型通过 `run_python` 加载调用。connector 目录包含 `connector.json`（`name` 必须与目录名一致，带 `entrypoint`、`tools` 等）和 Python 入口；入口必须提供 `call_tool(tool, arguments)`，工具名不得与内置工具或其他 connector 冲突。发现阶段只读取 JSON，不执行任何代码。
 - **时间预算与停止条件**：评测单题上限为 180s，Agent 默认总预算 165s、最后 30s 进入强制收尾；到点后拒绝继续执行工具，只允许一次收尾模型调用。LLM 请求、搜索、抓取、`research` 都接收剩余时间，搜索计划最多 4 条，只把相关性达标的证据计入核验；同一查询/URL/参数命中成功缓存；抓取失败按 URL、`max_chars` 和 `as_of` 组合分别记忆，同一组合首次失败后仍允许再次尝试，连续失败 2 次后冷却 30 秒，冷却结束可再试，历史快照失败不会阻塞普通抓取。Jina 熔断按作用域隔离：`jina-bing`、`jina-ddg` 以及每个抓取目标域名分别计数，连续失败 2 次后仅冷却该入口 30 秒，冷却结束只放行一个半开试探，其他搜索入口、其他域名和直接抓取不受影响。目标是提升通用检索能力，不为具体题目写死答案或绕过平台限制。
 - **上下文预算与恢复**：每次模型调用前按保守估算检查可见上下文（默认上限由 `HB_CONTEXT_TOKENS` 控制）；超出上限时不删除消息，也不破坏 assistant `tool_calls` 与 tool 结果的配对，而是把较早的工具结果裁剪到 4000/1500/500 字符并保留最近工具结果，必要时再压缩过大的工具调用参数和较早的 assistant 文本。模型服务返回 HTTP 400/413 且错误内容表明上下文超限时，Agent 先压缩再最多重试 2 次，而不是直接终止整题；单次模型响应最多执行 `HB_MAX_TOOL_CALLS_PER_STEP` 个工具调用，其余调用会收到成对的“未执行”错误结果，`finish` 始终优先处理。
 - **轨迹与工作目录隔离**：Agent trace 默认写到系统临时目录，并拒绝把 `HB_TRACE_DIR` 设在自身任务工作目录内。评测运行脚本进一步把 Harness 工作目录和 trace 目录分到独立运行目录，避免旧 `题目调用轨迹`/`hb_trace_*.jsonl` 被新一次作答读到；这是工作环境设计，不是针对某道题的规则。
@@ -249,7 +258,7 @@ python -m hb_agent --baseurl "https://<模型网关>/v1" --key "<临时凭据>" 
 - **统一平台访问（`platform`）**：`platform_registry.py` 定义统一适配器接口与注册表，并成为模型可见平台能力的唯一来源：系统提示中的平台能力段落与 `platform` 工具 schema 都在运行时根据已注册适配器生成，只有被至少一个适配器实现的动作才会出现在 schema 的 `action` 枚举中，未实现的动作在校验层拒绝调用。动作语义：`capabilities` 查看平台、动作和限制；`find` 用精确名称/账号/关键词找候选（1 个候选为 `ok`，多个为 `ambiguous`，0 个为 `not_found`）；`observe` 读取公开结构化指标（返回 `target`、`metrics`、`metric_labels`、`metric_units`、`source`、`source_url`、`observed_at` 和 `observations`）。默认适配器中知乎、微博、B 站实现 `find` + `observe`；微信、抖音、小红书、头条实现 `find`，因为尚未提供可靠公开指标接口，所以不声明 `observe`。各平台的 `find` 均先尝试可用的公开原生端点，再以现有公开搜索管线按站点限定回退，并只保留规范平台 URL；未列入平台行的动作不会出现在提示词或 schema 中。统一状态为 `ok` / `ambiguous` / `not_found` / `needs_auth` / `unsupported` / `rate_limited` / `unavailable`，非 `ok` 结果附带 `fallback`；相同请求会命中工具缓存，遵循停止条件。`history` 的 `source_url` + `metric` 与 `platform` 共享同一注册表；`observe` 的结果只是当前时点观测，不能冒充历史快照。工具不会绕过登录、验证码或私有权限。
 - **通用历史统计推导（`history`）**：历史题分成“先取证据，再做可复核推导”两层。`point_in_time` 用 `as_of`、带日期的 `readings`、每日净变化 `changes` 和覆盖区间 `changes_coverage` 求截止日值：直接读数为 `exact`，用锚点读数加减区间净变化为 `derived`；`period` 支持 `aggregation=reported`（报告期读数精确匹配）、按日读数聚合（`latest`/`first`/`max`/`min`/`sum`/`average`/`count`，需完整 `series_coverage`）和按变化聚合（`sum`/`average`/`count`/`max`/`min`，需完整 `changes_coverage`）。覆盖不完整返回 `partial`，证据互相矛盾返回 `conflict`，两者 `value` 都为 `null`，不能当作精确答案。`source_url` + `metric` 通过平台适配器读取当前结构化指标（例如知乎成员 `answer_count`），只作为“今天的观测”参与推导，不能冒充历史快照；变化记录很多时，可先用 `run_python` 写成 JSON，再通过 `history` 的 `input_file` 传入，避免把大段事件塞进上下文。该工具只做推导，不替代检索/抓取，也不会为了得到数值而补造证据。独立的 `history_collectors.py` 提供 `HistoryQuery`、`HistoryEvidence`、`HistoryCollector`、fixture 适配器与注册表：收集层负责产出带日期读数/变化、覆盖区间、来源与缺失项，转换时校验截止日、期间口径和覆盖完整性；收集器声明缺口时结果降级为 `partial` 而不是用当前值补数。平台历史接口后续只需实现同一收集器接口即可接入。
 - **图片附件**：启动时扫描 prompt 中的 Markdown 图片、HTML `<img>`、图片链接和裸图片 URL，下载后转为 OpenAI 兼容的 `image_url` data URL，随首条 user 消息以 content 数组发送；下载失败或模型不支持图像时会保留原始文本并继续运行。为避免上下文膨胀，非 PNG/JPEG、超大或带 EXIF 旋转的图片会用 Pillow 缩放/转码后再发送。若模型不支持视觉输入，则图片附件只能作为文本链接保留。
-- **工具范围**：`list_dir`、`read_file`、`write_file`、`run_python`、`run_shell`、`web_search`、`web_fetch`、`research`、`history`、`platform`，`finish` 由 Agent 主循环处理。
+- **工具范围**：`list_dir`、`read_file`、`write_file`、`run_python`、`run_shell`、`web_search`、`web_fetch`、`research`、`history`、`platform`，存在本地技能时的 `load_skill`，以及 `HB_CONNECTORS` 显式启用的 connector 工具；`finish` 由 Agent 主循环处理。
 
 ## 重新编译启动器
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from .connectors import ConnectorRegistry
 from .history import HISTORY_TOOL_SCHEMAS
 from .platform_registry import PlatformRegistry
 from .research import RESEARCH_TOOL_SCHEMAS
+from .skills import LOAD_SKILL_SCHEMA, SkillRegistry
 from .webtools import WEB_TOOL_SCHEMAS
 
 BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -147,14 +149,32 @@ BASE_TOOL_SCHEMAS.extend(RESEARCH_TOOL_SCHEMAS)
 BASE_TOOL_SCHEMAS.extend(HISTORY_TOOL_SCHEMAS)
 
 
-def build_tool_schemas(platform_registry: PlatformRegistry) -> list[dict[str, Any]]:
-    """Build the model-facing schemas from the live platform adapter registry."""
+def build_tool_schemas(
+    platform_registry: PlatformRegistry,
+    *,
+    skill_registry: SkillRegistry | None = None,
+    connector_registry: ConnectorRegistry | None = None,
+) -> list[dict[str, Any]]:
+    """Build model-facing schemas from the live capability registries."""
     schemas = [
         copy.deepcopy(item)
         for item in BASE_TOOL_SCHEMAS
         if item.get("function", {}).get("name") != "platform"
     ]
     schemas.append(platform_registry.tool_schema())
+    if skill_registry is not None and skill_registry.has_skills():
+        schemas.append(copy.deepcopy(LOAD_SKILL_SCHEMA))
+    if connector_registry is not None and connector_registry.has_connectors():
+        schemas.extend(copy.deepcopy(connector_registry.tool_schemas()))
+
+    seen: set[str] = set()
+    for schema in schemas:
+        name = schema.get("function", {}).get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("工具 schema 缺少有效的 function.name")
+        if name in seen:
+            raise ValueError(f"工具名称冲突: {name}")
+        seen.add(name)
     return schemas
 
 

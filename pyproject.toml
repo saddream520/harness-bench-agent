@@ -27,3 +27,6 @@ office = [
 
 [tool.setuptools.packages.find]
 include = ["hb_agent*"]
+
+[tool.setuptools]
+include-package-data = true

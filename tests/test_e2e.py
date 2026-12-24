@@ -152,6 +152,7 @@ class AgentEndToEndTests(unittest.TestCase):
         result, _stdout, stderr = self.assert_success(proc, cwd)
         self.assertEqual(result["outputs"], [])
         self.assertIn("[step", stderr)
+        self.assertIn("运行清单:", stderr)
         files = [p for p in cwd.iterdir() if p.is_file() and not p.name.startswith("hb_trace_")]
         self.assertEqual(files, [])
 
