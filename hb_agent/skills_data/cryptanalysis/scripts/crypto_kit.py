@@ -17,6 +17,62 @@ from collections import Counter, deque
 from pathlib import Path
 
 
+CRYPTO_PROOF_SCHEMA_VERSION = 3
+MECHANICAL_ENCODING_LAYERS = frozenset(
+    {"hex", "base64", "base64url", "base32", "base85", "url", "morse"}
+)
+RUNTIME_PROOF_KINDS = (
+    "encoding_chain",
+    "substitution",
+    "caesar",
+    "atbash",
+    "vigenere",
+    "rail_fence",
+    "xor",
+    "rsa",
+)
+ANALYSIS_ONLY_METHODS: dict[str, str] = {}
+CRIB_SOURCES = ("prompt", "guess", "none")
+
+
+def _mechanical_encoding_chain(layers: object) -> bool:
+    """Return whether every layer is a deterministic, low-ambiguity encoding."""
+    if not isinstance(layers, (list, tuple)) or not layers:
+        return False
+    return all(
+        isinstance(layer, str)
+        and layer.strip().lower() in MECHANICAL_ENCODING_LAYERS
+        for layer in layers
+    )
+
+
+def runtime_proof_schema() -> dict[str, object]:
+    """Describe the proof contract shared by helpers and the runtime verifier."""
+    return {
+        "schema_version": CRYPTO_PROOF_SCHEMA_VERSION,
+        "supported_proof_kinds": list(RUNTIME_PROOF_KINDS),
+        "mechanical_encoding_layers": sorted(MECHANICAL_ENCODING_LAYERS),
+        "analysis_only": dict(ANALYSIS_ONLY_METHODS),
+        "crib_sources": list(CRIB_SOURCES),
+        "rules": {
+            "mechanical_replay": (
+                "A pure deterministic encoding chain may be accepted from replay alone."
+            ),
+            "semantic_constraints": (
+                "Reverse, rotation, substitution, Caesar, Vigenere, rail fence and "
+                "statistical solving require explicit prompt constraints or the "
+                "runtime's independent strong-verification check; self-reported "
+                "heuristic flags do not weaken an already hard-verifiable proof."
+            ),
+            "prompt_crib": (
+                "Only a crib that appears in the prompt may be labelled "
+                "crib_source=prompt and counted as hard semantic evidence."
+            ),
+            "flag_shape": "A flag-like shape never certifies correctness by itself.",
+        },
+    }
+
+
 ENGLISH_FREQ = {
     "a": 0.08167,
     "b": 0.01492,
@@ -1084,19 +1140,30 @@ def verify_candidate(
     *,
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    prompt: str | None = None,
 ) -> dict[str, object]:
-    """Replay a decode chain and check explicit format/prefix constraints.
+    """Replay a decode chain and record mechanical/semantic/strong proof data.
 
     ``chain_matches`` is mechanical proof that the chain transforms the input
-    into the candidate. ``verified`` additionally requires an explicit known
-    prefix/plaintext constraint; a flag-like shape or heuristic score alone is
-    never enough.
+    into the candidate. ``verified`` additionally requires a constraint that
+    actually appears in ``prompt``. The runtime may still accept a non-flag
+    blind solution through its independent bidirectional replay and English
+    quality check; callers must not set constraints that are merely guessed.
     """
     current: str | None = original.strip()
-    operations = list(chain or [])
+    raw_operations = list(chain or [])
+    if all(isinstance(operation, str) for operation in raw_operations):
+        operations = [
+            operation.strip().lower() for operation in raw_operations
+        ]
+    else:
+        operations = raw_operations
     chain_ok = current is not None
     for operation in operations:
         if not chain_ok or not isinstance(operation, str):
+            chain_ok = False
+            break
+        if not operation:
             chain_ok = False
             break
         assert current is not None
@@ -1104,32 +1171,44 @@ def verify_candidate(
         chain_ok = current is not None
     recomputed = current if chain_ok else None
     chain_matches = chain_ok and recomputed == candidate
-    prefixes = _normalise_prefixes(known_prefixes)
-    plaintexts = _normalise_prefixes(known_plaintexts)
-    prefix_match = (
-        any(candidate.startswith(prefix) for prefix in prefixes)
-        if prefixes
-        else None
+    mechanical_replay = bool(
+        chain_matches and _mechanical_encoding_chain(operations)
     )
-    plaintext_match = (
-        any(candidate.startswith(plaintext) for plaintext in plaintexts)
-        if plaintexts
-        else None
+    evidence = _constraint_evidence(
+        candidate,
+        known_prefixes,
+        known_plaintexts,
+        prompt=prompt,
     )
+    prefixes = list(evidence["known_prefixes"])
+    plaintexts = list(evidence["known_plaintexts"])
+    prefix_match = evidence["known_prefix_match"]
+    plaintext_match = evidence["known_plaintext_match"]
     flag_like = is_flag_like(candidate)
-    constraints = [
-        value
-        for value in (prefix_match, plaintext_match)
-        if value is not None
-    ]
-    constraint_ok = bool(constraints) and all(constraints)
+    constraint_ok = bool(evidence["verified"])
+    crib_source = str(evidence["crib_source"])
     verified = bool(chain_matches and constraint_ok)
     if not chain_matches:
         reason = "解码链重放结果与候选不一致"
-    elif constraints and not constraint_ok:
+    elif evidence["constraints_supplied"] and not all(
+        value for value in (prefix_match, plaintext_match) if value is not None
+    ):
         reason = "候选不满足已知前缀/明文约束"
-    elif not constraints:
-        reason = "缺少显式的已知前缀/明文约束；只有 flag 形态不足以自证"
+    elif evidence["constraints_supplied"] and not constraint_ok:
+        reason = (
+            "解码链重放通过，但给定约束没有出现在题面中"
+            f"（crib_source={crib_source}）；猜测的约束不能作为题面证明"
+        )
+    elif not evidence["constraints_supplied"]:
+        if mechanical_replay:
+            reason = "纯确定性编码链已通过机械重放；不依赖 flag 形态或已知明文约束"
+        else:
+            reason = (
+                "解码链重放通过；未提供题面约束。含多解步骤的结果需运行期"
+                "双向重放与语义质量强验证，否则只能作为 heuristic 候选"
+            )
+    elif mechanical_replay:
+        reason = "解码链与约束一致，且为确定性机械编码链"
     else:
         reason = "解码链与约束一致"
     result: dict[str, object] = {
@@ -1140,26 +1219,22 @@ def verify_candidate(
         "known_prefix_match": prefix_match,
         "known_plaintext_match": plaintext_match,
         "flag_like": flag_like,
+        "mechanical_replay": mechanical_replay,
+        "crib_source": crib_source,
         "verified": verified,
         "reason": reason,
         "score": score_text(candidate),
     }
-    if verified:
+    if chain_matches:
         result["crypto_proof"] = {
             "kind": "encoding_chain",
             "ciphertext": original.strip(),
             "candidate": candidate,
             "layers": operations,
-            "heuristic_only": False,
-            "constraint_evidence": {
-                "flag_like": flag_like,
-                "known_prefixes": prefixes,
-                "known_plaintexts": plaintexts,
-                "known_prefix_match": prefix_match,
-                "known_plaintext_match": plaintext_match,
-                "constraints_supplied": bool(constraints),
-                "verified": bool(constraint_ok),
-            },
+            "schema_version": CRYPTO_PROOF_SCHEMA_VERSION,
+            "mechanical_replay": mechanical_replay,
+            "heuristic_only": bool(not mechanical_replay and not verified),
+            "constraint_evidence": evidence,
         }
     return result
 
@@ -1370,6 +1445,8 @@ def _constraint_evidence(
     candidate: str,
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    *,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     prefixes = _normalise_prefixes(known_prefixes)
     plaintexts = _normalise_prefixes(known_plaintexts)
@@ -1389,7 +1466,20 @@ def _constraint_evidence(
         if value is not None
     ]
     flag_like = is_flag_like(candidate)
-    verified = bool(constraints) and all(constraints)
+    supplied = [*prefixes, *plaintexts]
+    if not supplied:
+        crib_source = "none"
+    elif prompt is not None and all(
+        _constraint_in_prompt(prompt, item) for item in supplied
+    ):
+        crib_source = "prompt"
+    else:
+        crib_source = "guess"
+    verified = (
+        bool(constraints)
+        and all(constraints)
+        and crib_source == "prompt"
+    )
     return {
         "flag_like": flag_like,
         "known_prefixes": prefixes,
@@ -1397,8 +1487,18 @@ def _constraint_evidence(
         "known_prefix_match": prefix_match,
         "known_plaintext_match": plaintext_match,
         "constraints_supplied": bool(constraints),
+        "crib_source": crib_source,
         "verified": verified,
     }
+
+
+def _constraint_in_prompt(prompt: str | None, constraint: str) -> bool:
+    if not prompt or not constraint:
+        return False
+    return (
+        _compact_text(str(constraint)).lower()
+        in _compact_text(str(prompt)).lower()
+    )
 
 
 def _proof_envelope(
@@ -1410,16 +1510,34 @@ def _proof_envelope(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    mechanical_replay: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
-    evidence = _constraint_evidence(candidate, known_prefixes, known_plaintexts)
+    evidence = _constraint_evidence(
+        candidate,
+        known_prefixes,
+        known_plaintexts,
+        prompt=prompt,
+    )
+    # An ambiguous transform without a task-grounded constraint is only a
+    # heuristic candidate; the runtime gate must not treat it as an exact
+    # proof merely because the helper did not ask for a constraint.
+    heuristic = bool(heuristic_only or (
+        not mechanical_replay and not evidence["verified"]
+    ))
     return {
         "candidate": candidate,
         **evidence,
+        "schema_version": CRYPTO_PROOF_SCHEMA_VERSION,
+        "mechanical_replay": bool(mechanical_replay),
+        "heuristic_only": heuristic,
         "crypto_proof": {
             "kind": kind,
             "ciphertext": ciphertext.strip(),
             "candidate": candidate,
-            "heuristic_only": bool(heuristic_only),
+            "schema_version": CRYPTO_PROOF_SCHEMA_VERSION,
+            "mechanical_replay": bool(mechanical_replay),
+            "heuristic_only": heuristic,
             "constraint_evidence": evidence,
             **parameters,
         },
@@ -1433,6 +1551,7 @@ def proof_encoding_chain(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     """Replay an encoding chain and return a runtime-verifiable proof."""
     if not isinstance(ciphertext, str) or not ciphertext.strip():
@@ -1454,6 +1573,8 @@ def proof_encoding_chain(
         known_prefixes=known_prefixes,
         known_plaintexts=known_plaintexts,
         heuristic_only=heuristic_only,
+        mechanical_replay=_mechanical_encoding_chain(operations),
+        prompt=prompt,
     )
 
 
@@ -1464,6 +1585,7 @@ def proof_substitution(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     """Decrypt with a ciphertext->plaintext mapping and emit a proof."""
     if not isinstance(ciphertext, str) or not ciphertext.strip():
@@ -1478,6 +1600,7 @@ def proof_substitution(
         known_prefixes=known_prefixes,
         known_plaintexts=known_plaintexts,
         heuristic_only=heuristic_only,
+        prompt=prompt,
     )
 
 
@@ -1488,6 +1611,7 @@ def proof_caesar(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     """Decrypt a Caesar cipher. ``shift`` is the encryption shift (A->D = 3)."""
     if not isinstance(ciphertext, str) or not ciphertext.strip():
@@ -1502,6 +1626,7 @@ def proof_caesar(
         known_prefixes=known_prefixes,
         known_plaintexts=known_plaintexts,
         heuristic_only=heuristic_only,
+        prompt=prompt,
     )
 
 
@@ -1511,6 +1636,7 @@ def proof_atbash(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     if not isinstance(ciphertext, str) or not ciphertext.strip():
         raise ValueError("ciphertext 必须是非空字符串")
@@ -1523,6 +1649,7 @@ def proof_atbash(
         known_prefixes=known_prefixes,
         known_plaintexts=known_plaintexts,
         heuristic_only=heuristic_only,
+        prompt=prompt,
     )
 
 
@@ -1533,6 +1660,7 @@ def proof_vigenere(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     if not isinstance(ciphertext, str) or not ciphertext.strip():
         raise ValueError("ciphertext 必须是非空字符串")
@@ -1547,6 +1675,7 @@ def proof_vigenere(
         known_prefixes=known_prefixes,
         known_plaintexts=known_plaintexts,
         heuristic_only=heuristic_only,
+        prompt=prompt,
     )
 
 
@@ -1557,6 +1686,7 @@ def proof_rail_fence(
     known_prefixes: str | list[str] | tuple[str, ...] | None = None,
     known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
     heuristic_only: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, object]:
     if not isinstance(ciphertext, str) or not ciphertext.strip():
         raise ValueError("ciphertext 必须是非空字符串")
@@ -1572,6 +1702,121 @@ def proof_rail_fence(
         known_prefixes=known_prefixes,
         known_plaintexts=known_plaintexts,
         heuristic_only=heuristic_only,
+        prompt=prompt,
+    )
+
+
+def proof_xor(
+    ciphertext_hex: str,
+    key_hex: str,
+    *,
+    candidate_text: str | None = None,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+    prompt: str | None = None,
+) -> dict[str, object]:
+    """Decrypt fixed-key XOR bytes and expose a replayable proof."""
+    if not isinstance(ciphertext_hex, str) or not ciphertext_hex.strip():
+        raise ValueError("ciphertext_hex 必须是非空十六进制字符串")
+    if not isinstance(key_hex, str) or not key_hex.strip():
+        raise ValueError("key_hex 必须是非空十六进制字符串")
+    cipher_compact = _compact_text(ciphertext_hex)
+    key_compact = _compact_text(key_hex)
+    if cipher_compact[:2].lower() == "0x":
+        cipher_compact = cipher_compact[2:]
+    if key_compact[:2].lower() == "0x":
+        key_compact = key_compact[2:]
+    if not _hex_eligible(cipher_compact) or not _hex_eligible(key_compact):
+        raise ValueError("ciphertext_hex 和 key_hex 必须是偶数长度的十六进制字符串")
+    raw = bytes.fromhex(cipher_compact)
+    key = bytes.fromhex(key_compact)
+    if not raw or not any(key):
+        raise ValueError("XOR 密文不能为空且 key 不能全为零")
+    decoded = _text_from_bytes(bytes(byte ^ key[index % len(key)] for index, byte in enumerate(raw)))
+    if decoded is None:
+        raise ValueError("XOR 解密结果不是可打印文本；无法生成文本候选 proof")
+    if candidate_text is not None and str(candidate_text) != decoded:
+        raise ValueError("XOR 解密结果与 candidate_text 不一致")
+    return _proof_envelope(
+        candidate=decoded,
+        ciphertext=cipher_compact.lower(),
+        kind="xor",
+        parameters={
+            "ciphertext_hex": cipher_compact.lower(),
+            "key_hex": key_compact.lower(),
+            "key_length": len(key),
+        },
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+        prompt=prompt,
+    )
+
+
+def proof_rsa(
+    ciphertext: int,
+    e: int,
+    n: int,
+    plaintext: int,
+    *,
+    candidate: str | None = None,
+    p: int | None = None,
+    q: int | None = None,
+    known_prefixes: str | list[str] | tuple[str, ...] | None = None,
+    known_plaintexts: str | list[str] | tuple[str, ...] | None = None,
+    heuristic_only: bool = False,
+    prompt: str | None = None,
+) -> dict[str, object]:
+    """Return an RSA modular-exponentiation proof ``pow(m, e, n) == c``."""
+    try:
+        c = int(ciphertext)
+        exponent = int(e)
+        modulus = int(n)
+        message = int(plaintext)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("RSA ciphertext/e/n/plaintext 必须是整数") from exc
+    if modulus <= 1 or exponent <= 1:
+        raise ValueError("RSA 参数要求 n > 1 且 e > 1")
+    if c < 0 or c >= modulus:
+        raise ValueError("RSA ciphertext 必须在 [0, n) 内")
+    if message < 0 or message >= modulus:
+        raise ValueError("RSA plaintext 必须在 [0, n) 内")
+    if pow(message, exponent, modulus) != c:
+        raise ValueError("RSA 校验失败：pow(plaintext, e, n) != ciphertext")
+    if (p is None) != (q is None):
+        raise ValueError("p 和 q 必须同时提供或同时省略")
+    if p is not None and q is not None:
+        p = int(p)
+        q = int(q)
+        if p <= 1 or q <= 1 or p * q != modulus:
+            raise ValueError("RSA 的 p*q 必须等于 n")
+    raw = long_to_bytes(message)
+    if candidate is None:
+        decoded = _text_from_bytes(raw)
+        candidate = (
+            decoded
+            if decoded is not None and any(char.isalpha() for char in decoded)
+            else str(message)
+        )
+    parameters: dict[str, object] = {
+        "c": c,
+        "e": exponent,
+        "n": modulus,
+        "plaintext": message,
+        "ciphertext_hex": format(c, "x"),
+    }
+    if p is not None and q is not None:
+        parameters.update({"p": p, "q": q})
+    return _proof_envelope(
+        candidate=str(candidate),
+        ciphertext=str(c),
+        kind="rsa",
+        parameters=parameters,
+        known_prefixes=known_prefixes,
+        known_plaintexts=known_plaintexts,
+        heuristic_only=heuristic_only,
+        prompt=prompt,
     )
 
 
@@ -2426,6 +2671,11 @@ def rsa_from_factors(c: int, e: int, p: int, q: int) -> dict[str, object]:
 
 
 __all__ = [
+    "ANALYSIS_ONLY_METHODS",
+    "CRIB_SOURCES",
+    "CRYPTO_PROOF_SCHEMA_VERSION",
+    "MECHANICAL_ENCODING_LAYERS",
+    "RUNTIME_PROOF_KINDS",
     "atbash",
     "bytes_to_long",
     "caesar_bruteforce",
@@ -2452,8 +2702,10 @@ __all__ = [
     "proof_caesar",
     "proof_encoding_chain",
     "proof_rail_fence",
+    "proof_rsa",
     "proof_substitution",
     "proof_vigenere",
+    "proof_xor",
     "recursive_decode",
     "rail_fence_decode",
     "rail_fence_encode",
@@ -2463,6 +2715,7 @@ __all__ = [
     "rsa_from_factors",
     "rsa_small_e",
     "rsa_wiener",
+    "runtime_proof_schema",
     "score_text",
     "solve_substitution",
     "verify_candidate",

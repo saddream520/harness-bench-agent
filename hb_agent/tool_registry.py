@@ -112,6 +112,8 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "掩盖已经可以验证的结论；但启发式候选、猜测或未验证证据只能明确标为"
                 "partial/不确定，不能当作精确答案。只有无候选、证据冲突无法消解或"
                 "无法完成验证时才说明不确定性或缺口。"
+                "可选 status 用于显式声明收尾性质：exact（确定性结论）或 partial"
+                "（存在未验证候选/缺口；文本中未写“partial”也按 partial 处理）。"
                 "outputs 列出所有需要提交的文件及文字简介。"
             ),
             "parameters": {
@@ -138,6 +140,14 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             },
                             "required": ["path", "content"],
                         },
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["exact", "partial"],
+                        "description": (
+                            "可选收尾状态。exact 表示给出确定性结论；partial 表示仍有"
+                            "未验证候选或证据缺口。"
+                        ),
                     },
                 },
                 "required": ["answer", "outputs"],

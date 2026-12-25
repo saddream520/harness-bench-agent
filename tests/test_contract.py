@@ -46,6 +46,11 @@ class ContractTests(unittest.TestCase):
             ensure_ascii=False,
         )
         self.assertEqual(parse_structured_final(raw), json.loads(raw))
+        status_raw = json.dumps(
+            {"answer": "部分完成", "outputs": [], "status": "partial"},
+            ensure_ascii=False,
+        )
+        self.assertEqual(parse_structured_final(status_raw), json.loads(status_raw))
         fenced = "结果如下：\n```json\n" + raw + "\n```\n"
         self.assertEqual(parse_structured_final(fenced), json.loads(raw))
         self.assertIsNone(parse_structured_final("普通回答，没有 JSON。"))

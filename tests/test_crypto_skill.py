@@ -113,6 +113,7 @@ class CryptoKitTests(unittest.TestCase):
             plaintext,
             candidates[0]["chain"],
             known_prefixes="FLAG{",
+            prompt=f"已知 flag 前缀 FLAG{{，密文 {encoded}，请解码。",
         )
         self.assertTrue(verdict["chain_matches"])
         self.assertTrue(verdict["verified"])
@@ -130,12 +131,14 @@ class CryptoKitTests(unittest.TestCase):
             candidate["text"],
             candidate["chain"],
             known_prefixes="FRET{",
+            prompt=f"已知 flag 前缀 FRET{{，密文 {ciphertext}，请解码。",
         )
         self.assertTrue(verified["verified"])
         forged = kit.verify_candidate(
             ciphertext,
             "FRET{MIRROR_SX}",
             ["hex", "reverse"],
+            prompt=f"已知 flag 前缀 FRET{{，密文 {ciphertext}，请解码。",
         )
         self.assertFalse(forged["chain_matches"])
         self.assertFalse(forged["verified"])
@@ -164,6 +167,7 @@ class CryptoKitTests(unittest.TestCase):
             "FRET{OIMIAXRK_SX}",
             ["hex", "reverse"],
             known_prefixes="FRET{",
+            prompt=prompt,
         )
         self.assertTrue(proof["crypto_proof"]["constraint_evidence"]["verified"])
         ledger = EvidenceLedger()
@@ -183,15 +187,71 @@ class CryptoKitTests(unittest.TestCase):
         )
         self.assertTrue(report.passed, report)
 
-    def test_verification_requires_explicit_constraints(self) -> None:
+    def test_pure_encoding_chain_is_mechanical_replay(self) -> None:
         kit = self.kit
         plaintext = "FLAG{NO_CONSTRAINT_BUT_VALID_CHAIN}"
         encoded = base64.b64encode(plaintext.encode()).decode()
         verdict = kit.verify_candidate(encoded, plaintext, ["base64"])
         self.assertTrue(verdict["chain_matches"])
+        self.assertTrue(verdict["mechanical_replay"])
         self.assertFalse(verdict["verified"])
-        self.assertNotIn("crypto_proof", verdict)
-        self.assertIn("缺少显式", verdict["reason"])
+        proof = verdict["crypto_proof"]
+        self.assertEqual(proof["kind"], "encoding_chain")
+        self.assertTrue(proof["mechanical_replay"])
+        self.assertFalse(proof["constraint_evidence"]["verified"])
+
+        ledger = EvidenceLedger()
+        ledger.record(
+            step=1,
+            call_id="call_py",
+            tool="run_python",
+            arguments={},
+            result="exit_code=0\n[stdout]\n" + json.dumps(verdict, ensure_ascii=False),
+            ok=True,
+        )
+        report = CompletionGate().check(
+            prompt=f"请解码这个 Base64 字符串：{encoded}",
+            answer=plaintext,
+            outputs=(),
+            ledger=ledger,
+        )
+        self.assertTrue(report.passed, report)
+
+    def test_ambiguous_chain_still_requires_explicit_constraints(self) -> None:
+        kit = self.kit
+        plaintext = "FLAG{AMBIGUOUS_REVERSE}"
+        ciphertext = plaintext[::-1]
+        verdict = kit.verify_candidate(ciphertext, plaintext, ["reverse"])
+        self.assertTrue(verdict["chain_matches"])
+        self.assertFalse(verdict["mechanical_replay"])
+        self.assertFalse(verdict["verified"])
+        proof = verdict["crypto_proof"]
+        self.assertTrue(proof["heuristic_only"])
+        self.assertFalse(proof["mechanical_replay"])
+        self.assertEqual(proof["constraint_evidence"]["crib_source"], "none")
+        self.assertIn("未提供题面约束", verdict["reason"])
+
+    def test_helper_and_runtime_share_the_proof_contract(self) -> None:
+        from hb_agent.crypto_verifier import (
+            CRYPTO_PROOF_SCHEMA_VERSION,
+            SUPPORTED_PROOF_KINDS,
+        )
+
+        schema = self.kit.runtime_proof_schema()
+        self.assertEqual(schema["schema_version"], CRYPTO_PROOF_SCHEMA_VERSION)
+        self.assertEqual(
+            tuple(schema["supported_proof_kinds"]),
+            SUPPORTED_PROOF_KINDS,
+        )
+        self.assertEqual(
+            set(schema["analysis_only"]),
+            set(),
+        )
+        self.assertTrue({"xor", "rsa"} <= set(schema["supported_proof_kinds"]))
+        self.assertEqual(
+            tuple(schema["mechanical_encoding_layers"]),
+            tuple(sorted(self.kit.MECHANICAL_ENCODING_LAYERS)),
+        )
 
     def test_proof_helpers_expose_constraints_and_heuristic_marker(self) -> None:
         kit = self.kit
@@ -199,6 +259,7 @@ class CryptoKitTests(unittest.TestCase):
             "KHOOR ZRUOG",
             3,
             known_prefixes="HELLO",
+            prompt="已知明文前缀 HELLO，密文 KHOOR ZRUOG，请解密。",
         )
         self.assertTrue(verified["verified"])
         proof = verified["crypto_proof"]
@@ -208,6 +269,8 @@ class CryptoKitTests(unittest.TestCase):
         self.assertTrue(proof["constraint_evidence"]["verified"])
         unconstrained = kit.proof_caesar("KHOOR ZRUOG", 3)
         self.assertFalse(unconstrained["verified"])
+        self.assertTrue(unconstrained["heuristic_only"])
+        self.assertTrue(unconstrained["crypto_proof"]["heuristic_only"])
         self.assertFalse(
             unconstrained["crypto_proof"]["constraint_evidence"]["verified"]
         )
@@ -216,9 +279,78 @@ class CryptoKitTests(unittest.TestCase):
             3,
             known_prefixes="HELLO",
             heuristic_only=True,
+            prompt="已知明文前缀 HELLO，密文 KHOOR ZRUOG，请解密。",
         )
         self.assertTrue(heuristic["verified"])
         self.assertTrue(heuristic["crypto_proof"]["heuristic_only"])
+
+        guessed = kit.proof_caesar(
+            "KHOOR ZRUOG",
+            3,
+            known_prefixes="HELLO",
+        )
+        self.assertFalse(guessed["verified"])
+        self.assertTrue(guessed["crypto_proof"]["heuristic_only"])
+        self.assertEqual(
+            guessed["crypto_proof"]["constraint_evidence"]["crib_source"],
+            "guess",
+        )
+
+    def test_xor_and_rsa_proof_helpers_are_runtime_verifiable(self) -> None:
+        kit = self.kit
+        plaintext = "HELLO WORLD"
+        raw = plaintext.encode("utf-8")
+        key = bytes([0x42])
+        ciphertext = kit.xor_bytes(raw, key)
+        xor = kit.proof_xor(ciphertext.hex(), key.hex())
+        self.assertEqual(xor["crypto_proof"]["kind"], "xor")
+        self.assertEqual(
+            xor["crypto_proof"]["schema_version"],
+            kit.CRYPTO_PROOF_SCHEMA_VERSION,
+        )
+        xor_ledger = EvidenceLedger()
+        xor_ledger.record(
+            step=1,
+            call_id="call_xor",
+            tool="run_python",
+            arguments={},
+            result="exit_code=0\n[stdout]\n" + json.dumps(xor, ensure_ascii=False),
+            ok=True,
+        )
+        xor_report = CompletionGate().check(
+            prompt=f"密文 {ciphertext.hex()}，请解码。",
+            answer=plaintext,
+            outputs=(),
+            ledger=xor_ledger,
+        )
+        self.assertTrue(xor_report.passed, xor_report)
+
+        p, q, e = 1009, 1013, 65537
+        modulus = p * q
+        message = int.from_bytes(b"OK", "big")
+        c = pow(message, e, modulus)
+        rsa = kit.proof_rsa(c, e, modulus, message, p=p, q=q)
+        self.assertEqual(rsa["crypto_proof"]["kind"], "rsa")
+        self.assertEqual(
+            rsa["crypto_proof"]["schema_version"],
+            kit.CRYPTO_PROOF_SCHEMA_VERSION,
+        )
+        rsa_ledger = EvidenceLedger()
+        rsa_ledger.record(
+            step=1,
+            call_id="call_rsa",
+            tool="run_python",
+            arguments={},
+            result="exit_code=0\n[stdout]\n" + json.dumps(rsa, ensure_ascii=False),
+            ok=True,
+        )
+        rsa_report = CompletionGate().check(
+            prompt=f"RSA 密文 {c}，e={e}，n={modulus}，请解密。",
+            answer="OK",
+            outputs=(),
+            ledger=rsa_ledger,
+        )
+        self.assertTrue(rsa_report.passed, rsa_report)
 
     def test_classify_cipher_and_heuristic_limits(self) -> None:
         kit = self.kit
@@ -394,6 +526,7 @@ class CryptoKitTests(unittest.TestCase):
             ciphertext,
             int(solved[0]["shift"]),
             known_prefixes=["HELLO"],
+            prompt=prompt,
         )
         self.assertTrue(proof["crypto_proof"]["constraint_evidence"]["verified"])
 
@@ -426,7 +559,12 @@ class CryptoKitTests(unittest.TestCase):
         plaintext = "HELLO WORLD THIS IS A LONG ENOUGH CAESAR SAMPLE"
         ciphertext = kit.rot(plaintext, 3)
         prompt = f"已知明文前缀 HELLO，密文 {ciphertext}，请解密。"
-        proof = kit.proof_caesar(ciphertext, 3, known_prefixes=["HELLO"])
+        proof = kit.proof_caesar(
+            ciphertext,
+            3,
+            known_prefixes=["HELLO"],
+            prompt=prompt,
+        )
 
         def report_for(answer: str, candidate_proof: dict[str, object]):
             ledger = EvidenceLedger()
@@ -457,6 +595,7 @@ class CryptoKitTests(unittest.TestCase):
             ciphertext,
             4,
             known_prefixes=["HELLO"],
+            prompt=prompt,
         )
         wrong_candidate = kit.rot(ciphertext, -4)
         wrong_shift = report_for(wrong_candidate, wrong_proof)

@@ -1,0 +1,463 @@
+"""Verify that finish outputs are real, safe, and satisfy task file requests."""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+from .contract import MAX_OUTPUT_BYTES_TOTAL, MAX_OUTPUTS
+from .verification import VerificationContext, VerifierResult
+from .workspace_guard import WorkspaceGuard
+
+_FILE_EXTENSIONS = (
+    "txt|md|markdown|json|jsonl|csv|tsv|xlsx?|docx?|pptx?|pdf|png|jpe?g|"
+    "gif|bmp|webp|svg|zip|tar|gz|7z|py|js|ts|ipynb|html?|xml|ya?ml|toml|"
+    "ini|cfg|log|sql|parquet|bin|out|dat|asc|tex|rtf|geojson|pkl|npy|pt|"
+    "onnx|pbf|h5"
+)
+_EXT = rf"(?:{_FILE_EXTENSIONS})"
+_PATH_SEGMENT = r"[A-Za-z0-9_.-]+"
+_FILE_RE = re.compile(
+    rf"""
+    (?P<bracket_open>[（(\[【「『《])
+    (?P<bracketed>[^()\[\]【】「」『』《》\r\n]{{1,200}}\.{_EXT})
+    (?P<bracket_close>[）)\]】」』》])
+    |
+    (?P<quote>[`'"“”‘’])(?P<quoted>[^`'"“”‘’\r\n]{{1,200}}\.{_EXT})(?P=quote)
+    |
+    (?<![A-Za-z0-9_./\\-])
+    (?P<bare>(?:[A-Za-z]:[\\/])?
+        (?:{_PATH_SEGMENT}[\\/])*
+        {_PATH_SEGMENT}\.{_EXT})
+    (?![\w])
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+_OUTPUT_MARKERS = (
+    "保存到文件",
+    "输出到文件",
+    "output filename",
+    "output path",
+    "output file name",
+    "output file",
+    "输出文件名",
+    "生成文件",
+    "写入文件",
+    "result file",
+    "answer file",
+    "final file",
+    "保存为",
+    "保存到",
+    "保存成",
+    "另存为",
+    "写入到",
+    "写进",
+    "写到",
+    "写入",
+    "输出为",
+    "输出到",
+    "输出文件",
+    "输出路径",
+    "输出",
+    "生成",
+    "创建",
+    "写一个",
+    "写出",
+    "导出为",
+    "导出到",
+    "导出",
+    "转换为",
+    "转换到",
+    "转为",
+    "转成",
+    "交付",
+    "提交",
+    "存放",
+    "放到",
+    "放在",
+    "放入",
+    "存为",
+    "filename",
+    "file name",
+    "save as",
+    "save to",
+    "saved to",
+    "write into",
+    "write to",
+    "write",
+    "create",
+    "generate",
+    "produce",
+    "export",
+    "deliver",
+    "deliverable",
+    "deliverables",
+    "submit",
+    "store in",
+    "stored in",
+    "place in",
+    "placed in",
+    "put in",
+    "put into",
+    "output to",
+    "outputs",
+    "output",
+)
+_INPUT_MARKERS = (
+    "输入文件名",
+    "读取",
+    "读入",
+    "打开",
+    "输入文件",
+    "输入路径",
+    "输入",
+    "附件",
+    "参考",
+    "源文件",
+    "从",
+    "input file name",
+    "input filename",
+    "input file",
+    "read",
+    "reads",
+    "reading",
+    "load",
+    "loaded",
+    "opening",
+    "open",
+    "input",
+    "source file",
+    "source",
+    "attachment",
+    "attached",
+    "using",
+    "use",
+    "from",
+    "given",
+    "provided",
+    "based on",
+)
+
+_POST_OUTPUT_MARKERS = (
+    "作为输出文件",
+    "作为输出",
+    "作为交付文件",
+    "作为交付",
+    "作为结果文件",
+    "作为最终结果",
+    "作为最终文件",
+    "作为答案文件",
+    "是输出文件",
+    "为输出文件",
+    "是交付文件",
+    "为交付文件",
+    "是结果文件",
+    "为结果文件",
+    "是最终文件",
+    "为最终文件",
+    "必须交付",
+    "需要交付",
+    "待交付",
+    "待提交",
+    "as the output file",
+    "as an output file",
+    "as output",
+    "as the output",
+    "as the deliverable",
+    "as a deliverable",
+    "is the deliverable",
+    "is the output file",
+    "is the output",
+    "must be submitted",
+    "to be submitted",
+    "must be written",
+    "should be written",
+    "is required",
+    "is the required output",
+)
+
+_NEGATION_RE = re.compile(
+    r"(?:不要|无需|不需要|不用|禁止|不得|不能|请勿|切勿|别|"
+    r"do\s+not|don't|never|without|avoid|skip|not\s+required|no\s+need|optional)"
+    r"[^。.;\n]{0,16}$",
+    re.IGNORECASE,
+)
+
+
+def _clean_path_token(value: str) -> str:
+    cleaned = value.strip().strip("`'\"“”‘’「」『』")
+    while cleaned[:1] in "([{<（【《「『":
+        cleaned = cleaned[1:]
+    return cleaned.rstrip(".,;:!?)]}>）】》」』").strip()
+
+
+def _file_spans(text: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    for match in _FILE_RE.finditer(text):
+        for group in ("bracketed", "quoted", "bare"):
+            raw = match.group(group)
+            if raw is not None:
+                start = match.start(group)
+                end = match.end(group)
+                break
+        else:
+            continue
+        path = _clean_path_token(raw)
+        if not path:
+            continue
+        context = text[max(0, match.start() - 8):match.start()].lower()
+        if "://" in path or path.lower().startswith("www.") or "://" in context:
+            continue
+        spans.append((start, end, path))
+    return spans
+
+
+def _marker_pattern(marker: str) -> re.Pattern[str]:
+    if marker.isascii():
+        body = r"\s+".join(re.escape(part) for part in marker.split())
+        return re.compile(rf"(?<![A-Za-z]){body}(?![A-Za-z])", re.IGNORECASE)
+    return re.compile(re.escape(marker))
+
+
+def _marker_events(
+    text: str,
+    file_spans: list[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    events: list[tuple[int, int, str]] = []
+    for kind, markers in (
+        ("output", _OUTPUT_MARKERS),
+        ("input", _INPUT_MARKERS),
+        ("post_output", _POST_OUTPUT_MARKERS),
+    ):
+        for marker in markers:
+            for match in _marker_pattern(marker).finditer(text):
+                start, end = match.span()
+                if any(start < file_end and end > file_start
+                       for file_start, file_end, _ in file_spans):
+                    continue
+                events.append((start, end, kind))
+    return events
+
+
+def _output_marker_is_negated(text: str, start: int) -> bool:
+    return bool(_NEGATION_RE.search(text[max(0, start - 40):start]))
+
+
+def required_output_paths(prompt: str) -> tuple[str, ...]:
+    """Extract files the prompt explicitly asks the agent to create/deliver."""
+    text = prompt or ""
+    spans = _file_spans(text)
+    if not spans:
+        return ()
+    events = _marker_events(text, spans)
+    required: list[str] = []
+    seen: set[str] = set()
+    for file_start, _file_end, raw in spans:
+        before = [
+            event for event in events
+            if event[1] <= file_start and file_start - event[1] <= 260
+        ]
+        after = [
+            event for event in events
+            if event[2] == "post_output"
+            and event[0] >= _file_end
+            and event[0] - _file_end <= 60
+        ]
+        chosen: tuple[int, int, str] | None = None
+        if before:
+            chosen = max(
+                before,
+                key=lambda event: (event[1], event[1] - event[0]),
+            )
+        if after:
+            later = min(
+                after,
+                key=lambda event: (event[0], event[1] - event[0]),
+            )
+            if chosen is None:
+                chosen = later
+            elif chosen[2] == "input" and later[0] - _file_end < file_start - chosen[1]:
+                chosen = later
+        if chosen is None:
+            continue
+        start, _end, kind = chosen
+        if kind not in {"output", "post_output"}:
+            continue
+        if _output_marker_is_negated(text, start):
+            continue
+        key = raw.replace("\\", "/").casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        required.append(raw)
+    return tuple(required)
+
+
+def _is_absolute_or_drive(raw: str) -> bool:
+    if raw.startswith(("/", "\\")):
+        return True
+    try:
+        windows = PureWindowsPath(raw)
+        if windows.is_absolute() or windows.drive:
+            return True
+        if PurePosixPath(raw).is_absolute():
+            return True
+    except ValueError:
+        return True
+    return False
+
+
+def _readable_file_size(path: Path) -> int | None:
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            handle.read(1)
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _workspace_relative_key(path: Path, workspace: Path) -> str:
+    try:
+        return path.relative_to(workspace).as_posix().casefold()
+    except ValueError:
+        return str(path).casefold()
+
+
+def _resolve_required(raw: str, workspace: Path) -> tuple[Path | None, str | None]:
+    try:
+        candidate = Path(os.path.expanduser(raw))
+        if not candidate.is_absolute():
+            candidate = workspace / candidate
+        candidate = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None, f"无法解析题目要求的交付路径: {raw!r}"
+    try:
+        candidate.relative_to(workspace)
+    except ValueError:
+        return None, f"题目要求的交付文件不在工作目录内: {raw!r}"
+    return candidate, None
+
+
+class OutputVerifier:
+    """Reject missing, escaping, unreadable, or unreferenced output files."""
+
+    name = "outputs"
+
+    def applies(self, context: VerificationContext) -> bool:
+        return bool(context.outputs) or bool(
+            required_output_paths(context.prompt or "")
+        )
+
+    def verify(self, context: VerificationContext) -> VerifierResult:
+        workspace_value = context.workspace
+        required = required_output_paths(context.prompt or "")
+        if workspace_value is None:
+            return VerifierResult(
+                self.name,
+                "blocked",
+                ("输出验收缺少工作目录；无法核对交付文件",),
+                {"required": list(required)},
+            )
+        workspace = Path(workspace_value).resolve()
+        guard = WorkspaceGuard(workspace)
+        errors: list[str] = []
+        listed: dict[str, str] = {}
+        outputs = context.outputs
+        if not isinstance(outputs, (list, tuple)):
+            return VerifierResult(
+                self.name,
+                "blocked",
+                ("outputs 必须是数组",),
+            )
+        if len(outputs) > MAX_OUTPUTS:
+            errors.append(
+                f"outputs 数量 {len(outputs)} 超过上限 {MAX_OUTPUTS}"
+            )
+        total_size = 0
+        for index, item in enumerate(outputs, 1):
+            if not isinstance(item, dict):
+                errors.append(f"outputs[{index}] 不是对象")
+                continue
+            raw = item.get("path")
+            if not isinstance(raw, str) or not raw.strip():
+                errors.append(f"outputs[{index}] 缺少非空 path")
+                continue
+            raw = raw.strip()
+            if "\x00" in raw or ":" in raw or _is_absolute_or_drive(raw):
+                errors.append(
+                    f"outputs 路径必须是工作目录内的相对路径，不能是绝对路径或盘符路径: {raw!r}"
+                )
+                continue
+            parts = [part for part in raw.replace("\\", "/").split("/") if part]
+            if any(part == ".." for part in parts):
+                errors.append(f"outputs 路径不能通过 '..' 越过工作目录: {raw!r}")
+                continue
+            parts = [part for part in parts if part != "."]
+            if not parts:
+                errors.append(f"outputs 路径无效: {raw!r}")
+                continue
+            candidate = (workspace.joinpath(*parts)).resolve()
+            try:
+                display = candidate.relative_to(workspace).as_posix()
+            except ValueError:
+                errors.append(f"outputs 路径越出工作目录: {raw!r}")
+                continue
+            if guard.is_protected(candidate):
+                errors.append(f"outputs 不能提交受保护的轨迹文件: {display}")
+                continue
+            size = _readable_file_size(candidate)
+            if size is None:
+                errors.append(
+                    f"outputs 文件不存在、不是普通文件或不可读: {display}"
+                )
+                continue
+            if total_size + size > MAX_OUTPUT_BYTES_TOTAL:
+                errors.append("outputs 文件总大小超过平台上限")
+                continue
+            total_size += size
+            listed[_workspace_relative_key(candidate, workspace)] = display
+
+        for raw in required:
+            candidate, error = _resolve_required(raw, workspace)
+            if error:
+                errors.append(error)
+                continue
+            if guard.is_protected(candidate):
+                errors.append(f"题目指定的交付文件属于受保护路径: {raw!r}")
+                continue
+            if _readable_file_size(candidate) is None:
+                errors.append(
+                    f"题目指定的交付文件不存在或不可读: {raw!r}"
+                )
+                continue
+            key = _workspace_relative_key(candidate, workspace)
+            if key not in listed:
+                errors.append(
+                    f"题目指定的交付文件未列入 outputs: {raw!r}"
+                )
+
+        if errors:
+            return VerifierResult(
+                self.name,
+                "blocked",
+                tuple(errors),
+                {
+                    "required": list(required),
+                    "verified_outputs": list(listed.values()),
+                },
+            )
+        return VerifierResult(
+            self.name,
+            "passed",
+            details={
+                "required": list(required),
+                "verified_outputs": list(listed.values()),
+            },
+        )
+
+
+__all__ = ["OutputVerifier", "required_output_paths"]

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ from typing import Any
 from hb_agent.agent import Agent
 from hb_agent.crypto_verifier import CryptoProofVerifier
 from hb_agent.loop_guard import LoopGuard
+from hb_agent.output_verifier import OutputVerifier, required_output_paths
 from hb_agent.redact import Redactor
 from hb_agent.research_verifier import ResearchConflictVerifier
 from hb_agent.tools import Toolbox
@@ -18,6 +21,9 @@ from hb_agent.verification import (
     CompletionGate,
     EvidenceLedger,
     VerificationContext,
+    VerifierRegistry,
+    is_partial_answer,
+    normalize_finish_status,
 )
 
 
@@ -26,31 +32,43 @@ _CAESAR_PROMPT = "已知明文前缀 HELLO，密文 KHOOR ZRUOG，请解密。"
 _SUBSTITUTION_PROMPT = "已知明文前缀 FRET，密文 UIVG GVHG，请解密。"
 
 
-def _atbash_proof(*, heuristic_only: bool) -> dict[str, Any]:
+def _atbash_proof(
+    *,
+    heuristic_only: bool,
+    constraint_verified: bool = True,
+) -> dict[str, Any]:
+    constraints = ["FRET{"] if constraint_verified else []
     return {
         "kind": "atbash",
         "ciphertext": "UIVG{GVHG}",
         "candidate": "FRET{TEST}",
+        "schema_version": 3,
         "heuristic_only": heuristic_only,
         "constraint_evidence": {
-            "known_prefixes": ["FRET{"],
+            "known_prefixes": constraints,
             "known_plaintexts": [],
-            "verified": True,
+            "constraints_supplied": bool(constraints),
+            "crib_source": "prompt" if constraint_verified else "none",
+            "verified": constraint_verified,
         },
     }
 
 
-def _caesar_proof() -> dict[str, Any]:
+def _caesar_proof(*, constraint_verified: bool = True) -> dict[str, Any]:
+    constraints = ["HELLO"] if constraint_verified else []
     return {
         "kind": "caesar",
         "ciphertext": "KHOOR ZRUOG",
         "candidate": "HELLO WORLD",
         "shift": 3,
+        "schema_version": 3,
         "heuristic_only": False,
         "constraint_evidence": {
-            "known_prefixes": ["HELLO"],
+            "known_prefixes": constraints,
             "known_plaintexts": [],
-            "verified": True,
+            "constraints_supplied": bool(constraints),
+            "crib_source": "prompt" if constraint_verified else "none",
+            "verified": constraint_verified,
         },
     }
 
@@ -72,10 +90,13 @@ def _substitution_proof(
             "G": "T",
             "H": "S",
         },
+        "schema_version": 3,
         "heuristic_only": heuristic_only,
         "constraint_evidence": {
             "known_prefixes": constraints,
             "known_plaintexts": [],
+            "constraints_supplied": bool(constraints),
+            "crib_source": "prompt" if constraint_verified else "none",
             "verified": constraint_verified,
         },
     }
@@ -89,6 +110,7 @@ def _context(
     prompt: str,
     answer: str,
     payload: dict[str, Any] | None = None,
+    status: str | None = None,
 ) -> VerificationContext:
     ledger = EvidenceLedger()
     if payload is not None:
@@ -105,6 +127,7 @@ def _context(
         answer=answer,
         outputs=(),
         ledger=ledger,
+        status=status,
     )
 
 
@@ -161,9 +184,146 @@ class CryptoProofVerifierTests(unittest.TestCase):
         )
         self.assertEqual(blocked.status, "blocked")
         self.assertTrue(
-            any("显式已知前缀" in error for error in blocked.details["errors"]),
+            any("启发式" in reason for reason in blocked.reasons),
             blocked,
         )
+        self.assertEqual(blocked.details["heuristic_proofs"], 1)
+
+    def test_blind_caesar_candidate_with_strong_semantics_is_accepted(self) -> None:
+        proof = _caesar_proof(constraint_verified=False)
+        proof["heuristic_only"] = True
+        result = self.verifier.verify(
+            _context(
+                "密文 KHOOR ZRUOG，请解密。",
+                "HELLO WORLD",
+                {"crypto_proof": proof},
+            )
+        )
+        self.assertEqual(result.status, "passed", result)
+        self.assertEqual(result.details["proofs"], 1)
+
+    def test_weak_semantic_candidate_is_not_a_strong_solution(self) -> None:
+        proof = {
+            "kind": "caesar",
+            "ciphertext": "ABCDEFG",
+            "candidate": "ZABCDEF",
+            "shift": 1,
+            "schema_version": 3,
+            "heuristic_only": False,
+        }
+        prompt = "密文 ABCDEFG，请解密。"
+        blocked = self.verifier.verify(
+            _context(prompt, "ZABCDEF", {"crypto_proof": proof})
+        )
+        self.assertEqual(blocked.status, "blocked", blocked)
+        self.assertEqual(blocked.details["heuristic_proofs"], 1)
+
+        partial = self.verifier.verify(
+            _context(
+                prompt,
+                "候选是 ZABCDEF，尚未验证（partial）。",
+                {"crypto_proof": proof},
+                "partial",
+            )
+        )
+        self.assertEqual(partial.status, "partial", partial)
+
+    def test_strong_vigenere_candidate_is_accepted_and_long_key_rejected(self) -> None:
+        passed = self.verifier.verify(
+            _context(
+                "密文 LXFOPVEFRNHR，请破译。",
+                "ATTACKATDAWN",
+                {
+                    "crypto_proof": {
+                        "kind": "vigenere",
+                        "ciphertext": "LXFOPVEFRNHR",
+                        "candidate": "ATTACKATDAWN",
+                        "key": "LEMON",
+                        "schema_version": 3,
+                        "heuristic_only": True,
+                    }
+                },
+            )
+        )
+        self.assertEqual(passed.status, "passed", passed)
+
+        blocked = self.verifier.verify(
+            _context(
+                "密文 LXFOPVEFOEIB，请破译。",
+                "ATTACKATDAWN",
+                {
+                    "crypto_proof": {
+                        "kind": "vigenere",
+                        "ciphertext": "LXFOPVEFOEIB",
+                        "candidate": "ATTACKATDAWN",
+                        "key": "LEMONLEM",
+                        "schema_version": 3,
+                    }
+                },
+            )
+        )
+        self.assertEqual(blocked.status, "blocked", blocked)
+
+    def test_xor_and_rsa_proofs_are_replayed(self) -> None:
+        xor = self.verifier.verify(
+            _context(
+                "密文 0a070e0e0d62150d100e06，请解密。",
+                "HELLO WORLD",
+                {
+                    "crypto_proof": {
+                        "kind": "xor",
+                        "ciphertext": "0a070e0e0d62150d100e06",
+                        "ciphertext_hex": "0a070e0e0d62150d100e06",
+                        "key_hex": "42",
+                        "candidate": "HELLO WORLD",
+                        "schema_version": 3,
+                    }
+                },
+            )
+        )
+        self.assertEqual(xor.status, "passed", xor)
+
+        rsa = self.verifier.verify(
+            _context(
+                "RSA 密文 880810，e=65537，n=1022117，请解密。",
+                "OK",
+                {
+                    "crypto_proof": {
+                        "kind": "rsa",
+                        "ciphertext": "880810",
+                        "c": 880810,
+                        "e": 65537,
+                        "n": 1022117,
+                        "plaintext": 20299,
+                        "p": 1009,
+                        "q": 1013,
+                        "candidate": "OK",
+                        "schema_version": 3,
+                    }
+                },
+            )
+        )
+        self.assertEqual(rsa.status, "passed", rsa)
+
+        tampered = self.verifier.verify(
+            _context(
+                "RSA 密文 880810，e=65537，n=1022117，请解密。",
+                "OK",
+                {
+                    "crypto_proof": {
+                        "kind": "rsa",
+                        "ciphertext": "880810",
+                        "c": 880810,
+                        "e": 65537,
+                        "n": 1022117,
+                        "plaintext": 20298,
+                        "candidate": "OK",
+                        "schema_version": 3,
+                    }
+                },
+            )
+        )
+        self.assertEqual(tampered.status, "blocked", tampered)
 
     def test_nested_proofs_from_candidate_lists_are_extracted(self) -> None:
         payload = {
@@ -183,16 +343,20 @@ class CryptoProofVerifierTests(unittest.TestCase):
 
     def test_heuristic_candidate_is_only_allowed_as_partial(self) -> None:
         payload = {
-            "crypto_proof": _atbash_proof(heuristic_only=True)
+            "crypto_proof": _atbash_proof(
+                heuristic_only=True,
+                constraint_verified=False,
+            )
         }
+        prompt = "密文 UIVG{GVHG}，请解密。"
         exact = self.verifier.verify(
-            _context(_FLAG_PROMPT, "FRET{TEST}", payload)
+            _context(prompt, "FRET{TEST}", payload)
         )
         self.assertEqual(exact.status, "blocked")
 
         partial = self.verifier.verify(
             _context(
-                _FLAG_PROMPT,
+                prompt,
                 "当前只有启发式候选 FRET{TEST}，尚未验证（partial）。",
                 payload,
             )
@@ -200,11 +364,74 @@ class CryptoProofVerifierTests(unittest.TestCase):
         self.assertEqual(partial.status, "partial")
         self.assertEqual(partial.details["heuristic_proofs"], 1)
 
-    def test_flagged_answer_without_any_proof_is_blocked_even_if_partial(self) -> None:
-        result = self.verifier.verify(
+    def test_partial_answer_without_proof_is_allowed(self) -> None:
+        partial = self.verifier.verify(
             _context(_FLAG_PROMPT, "候选是 FRET{TEST}，但当前未验证。")
         )
+        self.assertEqual(partial.status, "partial")
+
+        blocked = self.verifier.verify(
+            _context(_FLAG_PROMPT, "FRET{TEST}")
+        )
+        self.assertEqual(blocked.status, "blocked")
+
+    def test_explicit_status_overrides_answer_markers(self) -> None:
+        partial = self.verifier.verify(
+            _context(_FLAG_PROMPT, "FRET{TEST}", status="partial")
+        )
+        self.assertEqual(partial.status, "partial")
+
+        blocked = self.verifier.verify(
+            _context(
+                _FLAG_PROMPT,
+                "FRET{TEST}（文本里写着未验证，但状态是 exact）",
+                status="exact",
+            )
+        )
+        self.assertEqual(blocked.status, "blocked")
+        self.assertTrue(is_partial_answer("未验证", "exact") is False)
+        self.assertTrue(is_partial_answer("完全确定", "partial") is True)
+        self.assertIsNone(normalize_finish_status("unknown"))
+
+    def test_flagged_answer_examples_do_not_override_a_valid_candidate(self) -> None:
+        result = self.verifier.verify(
+            _context(
+                _FLAG_PROMPT,
+                "失败示例 FRET{WRONG}；最终采用 FRET{TEST}。",
+                {"crypto_proof": _atbash_proof(heuristic_only=False)},
+            )
+        )
+        self.assertEqual(result.status, "passed", result)
+
+    def test_unknown_proof_kind_is_rejected(self) -> None:
+        payload = {
+            "crypto_proof": {
+                "kind": "rot47",
+                "ciphertext": "AAAA",
+                "candidate": "FRET{TEST}",
+                "heuristic_only": False,
+            }
+        }
+        result = self.verifier.verify(
+            _context("密文 AAAA，请解密得到 flag。", "FRET{TEST}", payload)
+        )
         self.assertEqual(result.status, "blocked")
+        self.assertTrue(
+            any("不支持的 crypto proof kind" in error for error in result.details["errors"]),
+            result,
+        )
+
+    def test_unsupported_proof_schema_version_is_rejected(self) -> None:
+        proof = _caesar_proof()
+        proof["schema_version"] = 999
+        result = self.verifier.verify(
+            _context(_CAESAR_PROMPT, "HELLO WORLD", {"crypto_proof": proof})
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertTrue(
+            any("schema 版本" in error for error in result.details["errors"]),
+            result,
+        )
 
 
 class ResearchConflictVerifierTests(unittest.TestCase):
@@ -427,6 +654,29 @@ class AgentFinishGateTests(unittest.TestCase):
         self.assertEqual(result["answer"], "FRET{TEST}")
         self.assertEqual(len(llm.calls), 2)
         self.assertEqual(agent.ledger.records[0].tool, "run_python")
+
+    def test_finish_status_partial_is_honored(self) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {
+                            "answer": "FRET{TEST}",
+                            "outputs": [],
+                            "status": "partial",
+                        },
+                        "call_finish_partial",
+                    )
+                ],
+            }
+        ]
+        agent, llm = self._agent(responses, "unused", prompt=_FLAG_PROMPT)
+        result = agent.run()
+        self.assertEqual(result["answer"], "FRET{TEST}")
+        self.assertEqual(len(llm.calls), 1)
 
     def test_rejected_finish_is_fed_back_and_partial_is_accepted(self) -> None:
         responses = [
@@ -784,13 +1034,255 @@ class AgentFinishGateTests(unittest.TestCase):
         self.assertTrue(any("保留最后未验证候选" in line for line in logs))
         self.assertFalse(any("验收 crypto_proof=passed" in line for line in logs))
 
+    def test_finish_gate_requires_task_file_and_accepts_listed_output(self) -> None:
+        (self.cwd / "answer.txt").write_text("done", encoding="utf-8")
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {"answer": "完成。", "outputs": []},
+                        "call_missing_file",
+                    )
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {
+                            "answer": "完成。",
+                            "outputs": [
+                                {
+                                    "path": "answer.txt",
+                                    "content": "最终交付答案",
+                                }
+                            ],
+                        },
+                        "call_with_file",
+                    )
+                ],
+            },
+        ]
+        agent, llm = self._agent(
+            responses,
+            "unused",
+            prompt="请将结果保存到 answer.txt。",
+            max_steps=2,
+        )
+        result = agent.run()
+        self.assertEqual(result["answer"], "完成。")
+        self.assertEqual(
+            result["outputs"],
+            [{"path": "answer.txt", "content": "最终交付答案"}],
+        )
+        self.assertEqual(len(llm.calls), 2)
+        feedback = [
+            message
+            for message in llm.calls[1]["messages"]
+            if message.get("role") == "tool"
+            and message.get("tool_call_id") == "call_missing_file"
+        ]
+        self.assertIn("outputs", feedback[0]["content"])
+
+
+class OutputVerifierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cwd = Path(self.tmp.name).resolve()
+        self.verifier = OutputVerifier()
+
+    def _context(
+        self,
+        prompt: str,
+        outputs: list[Any],
+        *,
+        workspace: Path | None = None,
+    ) -> VerificationContext:
+        return VerificationContext(
+            prompt=prompt,
+            answer="完成",
+            outputs=tuple(outputs),
+            ledger=EvidenceLedger(),
+            workspace=self.cwd if workspace is None else workspace,
+        )
+
+    def test_required_output_extraction_ignores_inputs_urls_and_negation(self) -> None:
+        cases = {
+            "请将结果保存到 answer.txt。": ("answer.txt",),
+            "请将结果写入 `out/result.json`。": ("out/result.json",),
+            "读取 input.txt 后，生成 report.md。": ("report.md",),
+            "Read input.txt and write result.csv.": ("result.csv",),
+            "Do not create temp.txt; only return the answer.": (),
+            "请直接回答问题，不需要创建文件。": (),
+            "请参考 https://example.com/file.txt。": (),
+            "最终答案写入（answer.txt）。": ("answer.txt",),
+            "请生成「out/report.md」。": ("out/report.md",),
+            "请写入answer.txt": ("answer.txt",),
+            "读取（input.txt）后生成 report.md。": ("report.md",),
+            "result.txt 作为输出文件。": ("result.txt",),
+            "The deliverable is `report.md`.": ("report.md",),
+            "answer.txt must be written.": ("answer.txt",),
+            "请将推导过程写入 solution.md，最终答案写入 answer.txt。": (
+                "solution.md",
+                "answer.txt",
+            ),
+        }
+        for prompt, expected in cases.items():
+            with self.subTest(prompt=prompt):
+                self.assertEqual(required_output_paths(prompt), expected)
+
+    def test_existing_relative_output_passes_gate(self) -> None:
+        (self.cwd / "answer.txt").write_text("ok", encoding="utf-8")
+        report = CompletionGate().check(
+            prompt="请将结果保存到 answer.txt。",
+            answer="完成",
+            outputs=[{"path": "answer.txt", "content": "答案"}],
+            ledger=EvidenceLedger(),
+            workspace=self.cwd,
+        )
+        self.assertTrue(report.passed, report)
+        self.assertEqual(report.summary, "outputs=passed")
+
+    def test_missing_or_omitted_required_output_is_blocked(self) -> None:
+        prompt = "请将结果保存到 answer.txt。"
+        report = CompletionGate().check(
+            prompt=prompt,
+            answer="完成",
+            outputs=[],
+            ledger=EvidenceLedger(),
+            workspace=self.cwd,
+        )
+        self.assertFalse(report.passed)
+        self.assertIn("不存在", report.failure_text)
+
+        (self.cwd / "answer.txt").write_text("ok", encoding="utf-8")
+        report = CompletionGate().check(
+            prompt=prompt,
+            answer="完成",
+            outputs=[],
+            ledger=EvidenceLedger(),
+            workspace=self.cwd,
+        )
+        self.assertFalse(report.passed)
+        self.assertIn("未列入 outputs", report.failure_text)
+
+        (self.cwd / "other.txt").write_text("ok", encoding="utf-8")
+        report = CompletionGate().check(
+            prompt=prompt,
+            answer="完成",
+            outputs=[{"path": "other.txt", "content": "其他文件"}],
+            ledger=EvidenceLedger(),
+            workspace=self.cwd,
+        )
+        self.assertFalse(report.passed)
+        self.assertIn("answer.txt", report.failure_text)
+
+    def test_nonexistent_or_directory_output_is_blocked(self) -> None:
+        (self.cwd / "dir").mkdir()
+        for path in ("missing.txt", "dir"):
+            with self.subTest(path=path):
+                result = self.verifier.verify(
+                    self._context("完成", [{"path": path, "content": "说明"}])
+                )
+                self.assertEqual(result.status, "blocked", result)
+
+    def test_unsafe_absolute_traversal_and_protected_paths_are_blocked(self) -> None:
+        (self.cwd / "answer.txt").write_text("ok", encoding="utf-8")
+        trace_dir = self.cwd / "题目调用轨迹"
+        trace_dir.mkdir()
+        (trace_dir / "trace.json").write_text("{}", encoding="utf-8")
+        cases = [
+            str(self.cwd / "answer.txt"),
+            "../answer.txt",
+            "sub/../../answer.txt",
+            ".",
+            "题目调用轨迹/trace.json",
+        ]
+        for path in cases:
+            with self.subTest(path=path):
+                result = self.verifier.verify(
+                    self._context("完成", [{"path": path, "content": "说明"}])
+                )
+                self.assertEqual(result.status, "blocked", result)
+
+    def test_required_file_must_exist_even_when_listed(self) -> None:
+        result = self.verifier.verify(
+            self._context(
+                "请将结果保存到 answer.txt。",
+                [{"path": "answer.txt", "content": "答案"}],
+            )
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertTrue(
+            any("不存在" in reason for reason in result.reasons),
+            result,
+        )
+
+    def test_output_validation_without_workspace_is_blocked(self) -> None:
+        (self.cwd / "answer.txt").write_text("ok", encoding="utf-8")
+        missing = VerificationContext(
+            prompt="完成",
+            answer="完成",
+            outputs=({"path": "answer.txt", "content": "答案"},),
+            ledger=EvidenceLedger(),
+            workspace=None,
+        )
+        self.assertEqual(self.verifier.verify(missing).status, "blocked")
+
+    def test_outputs_without_required_file_are_still_validated(self) -> None:
+        (self.cwd / "result.txt").write_text("ok", encoding="utf-8")
+        passed = self.verifier.verify(
+            self._context("完成", [{"path": "result.txt", "content": "结果"}])
+        )
+        self.assertEqual(passed.status, "passed")
+        blocked = self.verifier.verify(
+            self._context("完成", [{"path": "missing.txt", "content": "结果"}])
+        )
+        self.assertEqual(blocked.status, "blocked")
+
 
 class CompletionGateTest(unittest.TestCase):
-    def test_default_gate_wires_both_domain_verifiers(self) -> None:
+    def test_default_gate_wires_domain_and_output_verifiers(self) -> None:
         self.assertEqual(
             CompletionGate().registry.names(),
-            ("crypto_proof", "research_evidence"),
+            ("crypto_proof", "research_evidence", "outputs"),
         )
+
+
+class VerifierErrorTests(unittest.TestCase):
+    def test_broken_verifier_is_reported_but_does_not_block(self) -> None:
+        class BrokenVerifier:
+            name = "broken"
+
+            def applies(self, context: VerificationContext) -> bool:
+                return True
+
+            def verify(self, context: VerificationContext):
+                raise AttributeError("broken verifier")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            report = CompletionGate(
+                VerifierRegistry([BrokenVerifier()])
+            ).check(
+                prompt="任务",
+                answer="完成",
+                outputs=(),
+                ledger=EvidenceLedger(),
+            )
+        self.assertEqual(len(report.results), 1)
+        self.assertEqual(report.results[0].status, "verifier_error")
+        self.assertFalse(report.results[0].blocking)
+        self.assertTrue(report.passed)
+        self.assertIn("verifier_error", report.summary)
+        self.assertIn("AttributeError: broken verifier", stderr.getvalue())
+        self.assertIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":

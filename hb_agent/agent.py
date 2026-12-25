@@ -26,7 +26,12 @@ from .tools import (
 from .tool_registry import tool_names
 from .time_policy import TimePolicy
 from .trace import TraceWriter
-from .verification import CompletionGate, EvidenceLedger, GateReport
+from .verification import (
+    CompletionGate,
+    EvidenceLedger,
+    GateReport,
+    normalize_finish_status,
+)
 from .workspace_guard import WorkspaceGuard
 
 
@@ -423,12 +428,16 @@ class Agent:
         self,
         answer: str,
         outputs: list[Any],
+        *,
+        status: Any = None,
     ) -> GateReport:
         return self.completion_gate.check(
             prompt=self.prompt,
             answer=answer,
             outputs=outputs,
             ledger=self.ledger,
+            workspace=self.cwd,
+            status=status,
         )
 
     @staticmethod
@@ -470,7 +479,8 @@ class Agent:
             answer_text = str(answer)
         if not isinstance(outputs, list):
             outputs = []
-        report = self._completion_report(answer_text, outputs)
+        status = normalize_finish_status(args.get("status"))
+        report = self._completion_report(answer_text, outputs, status=status)
         if report.active:
             self.log(f"[验收] {report.summary}")
         if not report.passed:
@@ -478,12 +488,17 @@ class Agent:
                 "answer": answer_text,
                 "outputs": list(outputs),
                 "report": report,
+                "status": status,
             }
             raise FinishGateRejected(report)
         if allow_review and report.allow_commitment_review:
             reviewed = self._apply_commitment_review(answer_text)
             if reviewed != answer_text:
-                reviewed_report = self._completion_report(reviewed, outputs)
+                reviewed_report = self._completion_report(
+                    reviewed,
+                    outputs,
+                    status=status,
+                )
                 if reviewed_report.active:
                     self.log(f"[验收] 仲裁后 {reviewed_report.summary}")
                 if reviewed_report.passed and not reviewed_report.partial:
@@ -491,12 +506,14 @@ class Agent:
                 else:
                     self.log("证据仲裁改写未通过程序验收，保留原始草稿")
         self._captured = {"answer": answer_text, "outputs": outputs}
+        if status is not None:
+            self._captured["status"] = status
         self._captured_by = "finish_tool"
         # Record the assistant's final message and the finish call.
         self.trace.assistant(answer_text)
         self.trace.tool(
             "finish",
-            {"answer": answer_text, "outputs": outputs},
+            {"answer": answer_text, "outputs": outputs, "status": status},
             "已接收最终结果",
         )
         return {"answer": answer_text, "outputs": outputs}
@@ -506,6 +523,9 @@ class Agent:
             "answer": parsed.get("answer", ""),
             "outputs": parsed.get("outputs", []),
         }
+        status = normalize_finish_status(parsed.get("status"))
+        if status is not None:
+            self._captured["status"] = status
         self._captured_by = "final_json"
 
     def _capture_forced_content(self, step: int, content: str) -> bool:
@@ -518,10 +538,12 @@ class Agent:
             outputs = parsed.get("outputs", [])
             if not isinstance(outputs, list):
                 outputs = []
+            status = normalize_finish_status(parsed.get("status"))
         else:
             answer = text
             outputs = []
-        report = self._completion_report(str(answer), outputs)
+            status = None
+        report = self._completion_report(str(answer), outputs, status=status)
         if report.active:
             self.log(f"[step {step}] 强制收尾验收 {report.summary}")
         if not report.passed:
@@ -529,6 +551,7 @@ class Agent:
                 "answer": str(answer),
                 "outputs": list(outputs),
                 "report": report,
+                "status": status,
             }
             self.log(
                 f"[step {step}] 强制收尾内容未通过程序验收: {report.failure_text}"
@@ -539,6 +562,8 @@ class Agent:
             self.log(f"[step {step}] 强制收尾收到结构化最终回答")
         else:
             self._captured = {"answer": text, "outputs": []}
+            if status is not None:
+                self._captured["status"] = status
             self._captured_by = "forced_final_text"
             self.log(f"[step {step}] 时间预算内使用强制收尾文字回答")
         return True
@@ -747,9 +772,11 @@ class Agent:
                     parsed_outputs = parsed.get("outputs", [])
                     if not isinstance(parsed_outputs, list):
                         parsed_outputs = []
+                    parsed_status = normalize_finish_status(parsed.get("status"))
                     report = self._completion_report(
                         parsed_answer,
                         parsed_outputs,
+                        status=parsed_status,
                     )
                     if report.active:
                         self.log(f"[step {step}] 结构化最终回答验收 {report.summary}")

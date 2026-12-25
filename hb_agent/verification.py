@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Protocol
 
@@ -28,10 +30,33 @@ PARTIAL_MARKERS = (
     "cannot verify",
     "unable to confirm",
     "unable to verify",
+    "部分完成",
+    "未确认",
+    "尚未确认",
+    "未能确定",
+    "待验证",
+    "部分解",
+    "未得出",
 )
 
+FINISH_STATUSES = ("exact", "partial")
 
-def is_partial_answer(answer: str) -> bool:
+
+def normalize_finish_status(value: Any) -> str | None:
+    """Return the prose-independent finish status, or None when unspecified."""
+    if value is None:
+        return None
+    status = str(value).strip().lower()
+    return status if status in FINISH_STATUSES else None
+
+
+def is_partial_answer(answer: str, status: Any = None) -> bool:
+    """Prefer the explicit finish status; use text markers only as a fallback."""
+    normalized = normalize_finish_status(status)
+    if normalized == "partial":
+        return True
+    if normalized == "exact":
+        return False
     lowered = (answer or "").lower()
     return any(marker.lower() in lowered for marker in PARTIAL_MARKERS)
 
@@ -122,12 +147,14 @@ class VerificationContext:
     answer: str
     outputs: tuple[Any, ...]
     ledger: EvidenceLedger
+    workspace: Any = None
+    status: str | None = None
 
 
 @dataclass(frozen=True)
 class VerifierResult:
     verifier: str
-    status: str  # passed | partial | blocked
+    status: str  # passed | partial | blocked | verifier_error
     reasons: tuple[str, ...] = ()
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -225,42 +252,51 @@ class VerifierRegistry:
                 if not verifier.applies(context):
                     continue
             except Exception as exc:
+                self._log_internal_error("适用性检查", name, exc)
                 results.append(
                     VerifierResult(
                         name,
-                        "blocked",
-                        (
-                            f"验收器适用性检查异常: "
-                            f"{type(exc).__name__}: {exc}",
-                        ),
+                        "verifier_error",
+                        (f"验收器适用性检查异常: {type(exc).__name__}: {exc}",),
                     )
                 )
                 continue
             try:
                 result = verifier.verify(context)
             except Exception as exc:
+                self._log_internal_error("执行", name, exc)
                 results.append(
                     VerifierResult(
                         name,
-                        "blocked",
+                        "verifier_error",
                         (f"验收器执行异常: {type(exc).__name__}: {exc}",),
                     )
                 )
                 continue
             if not isinstance(result, VerifierResult):
+                self._log_internal_error(
+                    "返回类型",
+                    name,
+                    TypeError(f"返回类型无效: {type(result).__name__}"),
+                )
                 results.append(
                     VerifierResult(
                         name,
-                        "blocked",
+                        "verifier_error",
                         ("验收器返回类型无效",),
                     )
                 )
                 continue
-            if result.status not in {"passed", "partial", "blocked"}:
+            if result.status not in {"passed", "partial", "blocked", "verifier_error"}:
+                self._log_internal_error(
+                    "返回状态",
+                    name,
+                    ValueError(f"未知状态: {result.status}"),
+                )
                 results.append(
                     VerifierResult(
                         name,
-                        "blocked",
+                        "verifier_error",
                         (f"验收器返回未知状态: {result.status}",),
                     )
                 )
@@ -274,6 +310,14 @@ class VerifierRegistry:
                 )
             results.append(result)
         return GateReport(tuple(results))
+
+    @staticmethod
+    def _log_internal_error(phase: str, name: str, exc: BaseException) -> None:
+        print(
+            f"[验收器内部异常] {name} {phase}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        traceback.print_exc(file=sys.stderr)
 
 
 class CompletionGate:
@@ -289,12 +333,16 @@ class CompletionGate:
         answer: str,
         outputs: Iterable[Any],
         ledger: EvidenceLedger,
+        workspace: Any = None,
+        status: Any = None,
     ) -> GateReport:
         context = VerificationContext(
             prompt=str(prompt or ""),
             answer=str(answer or ""),
             outputs=tuple(outputs or ()),
             ledger=ledger,
+            workspace=workspace,
+            status=normalize_finish_status(status),
         )
         return self.registry.verify(context)
 
@@ -302,12 +350,14 @@ class CompletionGate:
 def default_verifier_registry() -> VerifierRegistry:
     """Wire the built-in domain verifiers in deterministic order."""
     from .crypto_verifier import CryptoProofVerifier
+    from .output_verifier import OutputVerifier
     from .research_verifier import ResearchConflictVerifier
 
     return VerifierRegistry(
         [
             CryptoProofVerifier(),
             ResearchConflictVerifier(),
+            OutputVerifier(),
         ]
     )
 
@@ -317,6 +367,7 @@ __all__ = [
     "CompletionVerifier",
     "EvidenceLedger",
     "EvidenceRecord",
+    "FINISH_STATUSES",
     "GateReport",
     "PARTIAL_MARKERS",
     "VerificationContext",
@@ -324,4 +375,5 @@ __all__ = [
     "VerifierResult",
     "default_verifier_registry",
     "is_partial_answer",
+    "normalize_finish_status",
 ]

@@ -69,10 +69,13 @@ def parse_structured_final(content: str) -> dict[str, Any] | None:
         answer = obj.get("answer")
         if isinstance(answer, (str, int, float)) and not isinstance(answer, bool):
             outputs = obj.get("outputs")
-            return {
+            parsed: dict[str, Any] = {
                 "answer": str(answer),
                 "outputs": outputs if isinstance(outputs, list) else [],
             }
+            if "status" in obj:
+                parsed["status"] = obj.get("status")
+            return parsed
     return None
 
 
