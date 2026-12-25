@@ -243,6 +243,8 @@ python -m hb_agent --baseurl "https://<模型网关>/v1" --key "<临时凭据>" 
 
 `run_bench.ps1` 默认在启动评测前做一次 **Tavily 最小搜索预检**：脚本依次从当前进程、用户级、机器级环境变量中读取 `TAVILY_API_KEY` / `HB_TAVILY_API_KEY`（值不显示），再调用 `scripts/check_providers.py`。若 Key 缺失/返回 401/403/429/432/433，或网络不可用，脚本会立即停止，避免整场评测在降级搜索源上跑完；`-DryRun` 不发起网络预检。确需在未配置 Tavily 时运行可显式加 `-SkipProviderCheck`，但此时会回到免费搜索源，成绩不能当作完整搜索能力。更新 User 级 Key 后，如果当前终端或 DSH 仍持有旧进程变量，需要重启它们或新开终端。
 
+Windows 上 `harness-bench` 需要以 Medium 完整性运行。在 DSH 的 `workspace-write` 受限会话里，进程是 Low Mandatory Level，Windows 会拒绝 `harness-bench` 读取 WMI 设备标识和写入 `%USERPROFILE%\.harness-bench\runner\tmp`。脚本会在预检前直接说明原因并退出，不发起评测；此时请把本会话切换到「完全权限」（`danger-full-access`），或在普通 Windows PowerShell 中运行。在非受限会话中，如果工作区、[harness-bench.exe](</F:/ai_class_agent/harness-bench.exe>) 或 [hb-agent.exe](</F:/ai_class_agent/hb-agent.exe>) 带有继承来的 Low 标签，脚本会自动修复为 Medium；受限会话中的 `-DryRun` 只预览路径和命令，不会修改标签或启动评测。
+
 不要直接在 `F:\ai_class_agent` 目录执行 `harness-bench run`：历史 trace、`题目调用轨迹` 等评测残留会出现在 Agent 工作目录里，既影响行为也违反隔离要求。
 
 `harness-bench list` 当前显示两个数据集：`websearch-bench@v2 · WebSearch Bench · 15 题 · accuracy@1` 和 `websearch-bench@v1 · WebSearch Bench · 5 题 · accuracy@1`；隔离脚本默认使用 v2，需要回测 v1 时加 `-DataId "websearch-bench@v1"`。登录需要平台地址和平台个人页中的私有 User ID。真实评测时，Harness 会自己调用 Agent，并传入平台分配的 `--baseurl`、`--key` 和任务 prompt。不要把 mock 地址、真实 key 或账号信息写进代码或仓库。真实 `login` / `run` 使用本机 Harness runner 建立的使用者会话；会话凭据不写入仓库。
