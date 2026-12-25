@@ -14,6 +14,7 @@ import string
 import urllib.parse
 from array import array
 from collections import Counter, deque
+from itertools import combinations, islice, product
 from pathlib import Path
 
 
@@ -30,6 +31,7 @@ RUNTIME_PROOF_KINDS = (
     "rail_fence",
     "xor",
     "rsa",
+    "hill",
 )
 ANALYSIS_ONLY_METHODS: dict[str, str] = {}
 CRIB_SOURCES = ("prompt", "guess", "none")
@@ -63,6 +65,13 @@ def runtime_proof_schema() -> dict[str, object]:
                 "statistical solving require explicit prompt constraints or the "
                 "runtime's independent strong-verification check; self-reported "
                 "heuristic flags do not weaken an already hard-verifiable proof."
+            ),
+            "hill": (
+                "Hill puzzles need a non-identity invertible mod-256 matrix and an "
+                "independently replayed block ciphertext/plaintext pair. `candidate` "
+                "is the clean UTF-8 text; PKCS#7 or NUL tail padding is replayed via "
+                "`padding_hex` so exact byte-level encryption/decryption still holds. "
+                "The runtime also checks strict UTF-8 and Chinese/English quality."
             ),
             "prompt_crib": (
                 "Only a crib that appears in the prompt may be labelled "
@@ -1512,6 +1521,8 @@ def _proof_envelope(
     heuristic_only: bool = False,
     mechanical_replay: bool = False,
     prompt: str | None = None,
+    extra_evidence: dict[str, object] | None = None,
+    force_strong: bool = False,
 ) -> dict[str, object]:
     evidence = _constraint_evidence(
         candidate,
@@ -1519,11 +1530,13 @@ def _proof_envelope(
         known_plaintexts,
         prompt=prompt,
     )
+    if extra_evidence:
+        evidence.update(extra_evidence)
     # An ambiguous transform without a task-grounded constraint is only a
     # heuristic candidate; the runtime gate must not treat it as an exact
     # proof merely because the helper did not ask for a constraint.
     heuristic = bool(heuristic_only or (
-        not mechanical_replay and not evidence["verified"]
+        not mechanical_replay and not force_strong and not evidence["verified"]
     ))
     return {
         "candidate": candidate,
@@ -2670,6 +2683,1565 @@ def rsa_from_factors(c: int, e: int, p: int, q: int) -> dict[str, object]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Hill cipher over Z/256 with UTF-8 byte blocks
+# ---------------------------------------------------------------------------
+
+# Note: 0x00 is intentionally NOT in the general scoring set. Allowing NUL makes
+# a degenerate all-zero key row score 100% on every block and drowns out real rows.
+_HILL_ALLOWED_BYTES = frozenset(
+    {9, 10, 13}
+    | set(range(32, 127))
+    | set(range(128, 192))
+    | set(range(224, 240))
+)
+_HILL_ALLOWED_TABLE = bytes(
+    1 if value in _HILL_ALLOWED_BYTES else 0 for value in range(256)
+)
+_HILL_TRAILING_PADDING = "".join(
+    chr(value) for value in range(32) if value not in (9, 10, 13)
+)
+_HILL_ZH_COMMON_WORDS = (
+    "的", "了", "在", "是", "和", "与", "及", "中", "为", "对", "将", "把",
+    "被", "由", "于", "从", "到", "有", "无", "不", "也", "都", "而", "或",
+    "并", "已", "未", "可", "能", "会", "请", "我们", "你们", "他们", "公司",
+    "集团", "合同", "交付", "合计", "共计", "总计", "其中", "工作", "时间",
+    "问题", "回答", "昨天", "今天", "明天", "今年", "本月", "期间", "数量",
+    "备件", "包装", "清单", "入库", "现场", "照片", "记录", "确认", "材料",
+    "设备", "系统", "编号", "地址", "电话", "人员", "客户", "用户", "采购",
+    "配送", "中心", "需要", "可以", "已经", "完成", "安排", "负责", "联系",
+    "通知", "要求", "验收", "签收", "机电", "称重", "仪器", "仪表", "万元",
+    "单价", "金额", "收到", "按照", "批次", "第二批", "第一批", "发货", "到货",
+    "谢谢", "敬请", "特此", "同志", "朋友", "尊敬", "相关", "业务", "项目",
+    "生产", "安装", "调试", "使用", "说明", "如下", "以上", "所有", "每一",
+    "每个", "部分", "全部", "其他", "以及", "或者", "因为", "所以", "但是",
+    "如果", "然后", "并且", "而且", "虽然", "根据", "按照", "关于", "对于",
+)
+_HILL_ENTITY_SUFFIXES = (
+    "股份有限公司", "有限责任公司", "有限公司", "公司", "集团", "机电", "设备",
+    "称重仪", "仪器", "仪表", "采购部", "配送中心", "中心", "工厂", "厂",
+    "商店", "超市", "医院", "学校", "大学", "学院", "银行", "支行",
+    "研究院", "研究所", "委员会", "镇政府", "政府", "镇", "村", "街道",
+    "社区", "店", "馆", "局", "院", "所",
+)
+_HILL_ENTITY_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,6}(?:"
+    + "|".join(sorted(_HILL_ENTITY_SUFFIXES, key=len, reverse=True))
+    + r"))"
+)
+_HILL_KNOWN_PLAINTEXT_RE = re.compile(
+    r'''(?:已知明文(?:片段|前缀)?|known\s+plaintext(?:\s+prefix)?)\s*'''
+    r'''(?:是|为|[:：=]|is)?\s*[`"'“”‘’]?'''
+    r'''([^\s，。；,:：、?？!！（）()\[\]【】《》<>`"'“”‘’]{2,80})''',
+    re.IGNORECASE,
+)
+_HILL_TERM_STOPWORDS = frozenset(
+    {
+        "已知明文", "明文", "密文", "原始明文", "原始密文", "题目", "问题",
+        "材料", "加密", "解密", "破译", "分析", "还原", "回答", "答案",
+        "格式", "内容", "数据", "文本", "字符串", "给定", "根据", "其中",
+        "要求", "如下", "以上", "以下", "这个", "那个", "是否",
+    }
+)
+_HILL_TERM_LEAD_STOP = (
+    "这家", "那家", "这个", "那个", "一家", "这家", "上述", "前述", "相关",
+    "其中", "贵司", "我们",
+)
+
+
+def _hill_plain_bytes(value: str | bytes | bytearray | memoryview, *, encoding: str = "utf-8") -> bytes:
+    if isinstance(value, str):
+        return value.encode(encoding)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    raise TypeError("数据必须是 str 或 bytes")
+
+
+def _hill_last_error(exc: Exception) -> str:
+    return str(exc) or exc.__class__.__name__
+
+
+def _hill_matrix(value: object, name: str = "matrix") -> list[list[int]]:
+    if isinstance(value, (str, bytes)) or value is None:
+        raise ValueError(f"{name} 必须是 n×n 的整数矩阵")
+    try:
+        rows = [list(row) for row in value]  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise ValueError(f"{name} 必须是 n×n 的整数矩阵") from exc
+    size = len(rows)
+    if size < 2 or size > 8:
+        raise ValueError(f"{name} 的阶数必须在 2..8 之间")
+    matrix: list[list[int]] = []
+    for row in rows:
+        if len(row) != size:
+            raise ValueError(f"{name} 必须是方阵")
+        converted: list[int] = []
+        for item in row:
+            try:
+                converted.append(int(item) % 256)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} 的元素必须是整数") from exc
+        matrix.append(converted)
+    return matrix
+
+
+def _hill_matrix_mul(left: list[list[int]], right: list[list[int]]) -> list[list[int]]:
+    size = len(left)
+    return [
+        [
+            sum(left[row][index] * right[index][column] for index in range(size)) % 256
+            for column in range(size)
+        ]
+        for row in range(size)
+    ]
+
+
+def _hill_solve_square(matrix: list[list[int]], rhs: list[int]) -> list[int] | None:
+    """Solve A·x = b (mod 256), returning None if A is not invertible."""
+    size = len(matrix)
+    if size == 0 or len(rhs) != size or any(len(row) != size for row in matrix):
+        return None
+    augmented = [
+        [int(value) % 256 for value in matrix[row]] + [int(rhs[row]) % 256]
+        for row in range(size)
+    ]
+    for column in range(size):
+        pivot = next(
+            (row for row in range(column, size) if augmented[row][column] % 2 == 1),
+            None,
+        )
+        if pivot is None:
+            return None
+        if pivot != column:
+            augmented[column], augmented[pivot] = augmented[pivot], augmented[column]
+        inverse = pow(augmented[column][column] % 256, -1, 256)
+        augmented[column] = [
+            value * inverse % 256 for value in augmented[column]
+        ]
+        for row in range(size):
+            if row == column:
+                continue
+            factor = augmented[row][column] % 256
+            if not factor:
+                continue
+            augmented[row] = [
+                (augmented[row][index] - factor * augmented[column][index]) % 256
+                for index in range(size + 1)
+            ]
+    return [augmented[row][size] % 256 for row in range(size)]
+
+
+def hill_matrix_inverse(matrix: object) -> list[list[int]]:
+    """Return the inverse of a Hill key matrix over Z/256.
+
+    A matrix is invertible modulo 256 exactly when its determinant is odd.
+    Reversibility therefore requires the matrix to be invertible modulo 2.
+    """
+    normalized = _hill_matrix(matrix, "matrix")
+    size = len(normalized)
+    columns: list[list[int]] = []
+    for column in range(size):
+        basis = [1 if row == column else 0 for row in range(size)]
+        solution = _hill_solve_square(normalized, basis)
+        if solution is None:
+            raise ValueError("矩阵在模 256 下不可逆（行列式必须为奇数）")
+        columns.append(solution)
+    return [
+        [columns[column][row] for column in range(size)]
+        for row in range(size)
+    ]
+
+
+def _hill_apply_bytes(data: bytes, matrix: list[list[int]]) -> bytes:
+    size = len(matrix)
+    if size < 1:
+        raise ValueError("Hill 矩阵不能为空")
+    if len(data) % size:
+        raise ValueError(
+            f"数据长度 {len(data)} 不是块大小 {size} 的整数倍"
+        )
+    output = bytearray()
+    for offset in range(0, len(data), size):
+        block = data[offset : offset + size]
+        for row in matrix:
+            output.append(
+                sum(coefficient * value for coefficient, value in zip(row, block)) % 256
+            )
+    return bytes(output)
+
+
+def hill_apply_matrix(
+    data: str | bytes | bytearray | memoryview,
+    matrix: object,
+    *,
+    encoding: str = "utf-8",
+) -> bytes:
+    """Apply an arbitrary Hill linear map to raw or UTF-8-encoded data.
+
+    This is useful when you have obtained a decrypt matrix directly rather
+    than the encryption key. It performs no automatic padding.
+    """
+    normalized = _hill_matrix(matrix, "matrix")
+    raw = _hill_plain_bytes(data, encoding=encoding)
+    return _hill_apply_bytes(raw, normalized)
+
+
+def hill_encrypt(
+    plaintext: str | bytes | bytearray | memoryview,
+    key_matrix: object,
+    *,
+    encoding: str = "utf-8",
+    pad_byte: int | None = None,
+) -> bytes:
+    """Encrypt UTF-8 bytes with a Hill key matrix modulo 256.
+
+    The plaintext data must already be a multiple of the key size. If a
+    padding byte is desired, pass it explicitly (UTF-8 Chinese plaintexts
+    normally use block sizes, not guessed padding). The output is raw bytes;
+    base64/hex encoding is a separate presentation concern.
+    """
+    key = _hill_matrix(key_matrix, "key_matrix")
+    data = _hill_plain_bytes(plaintext, encoding=encoding)
+    size = len(key)
+    remainder = len(data) % size
+    if remainder:
+        if pad_byte is None:
+            raise ValueError(
+                f"明文字节长度 {len(data)} 不是块大小 {size} 的整数倍；"
+                "如需分块请显式指定 pad_byte 或补齐明文，而不是猜测填充"
+            )
+        if not isinstance(pad_byte, int) or not 0 <= pad_byte <= 255:
+            raise ValueError("pad_byte 必须是 0..255 的整数")
+        data += bytes([pad_byte]) * (size - remainder)
+    return _hill_apply_bytes(data, key)
+
+
+def hill_decrypt(
+    ciphertext: str | bytes | bytearray | memoryview,
+    key_matrix: object,
+    *,
+    encoding: str | None = None,
+) -> bytes:
+    """Decrypt Hill ciphertext with the encryption key matrix.
+
+    Strings are decoded using ``encoding`` (or auto-detected as hex/base64/
+    base64url/UTF-8 when omitted). Bytes are treated as raw ciphertext bytes.
+    """
+    raw, _ = _hill_decode_ciphertext(ciphertext, encoding)
+    key = _hill_matrix(key_matrix, "key_matrix")
+    if len(raw) % len(key):
+        raise ValueError(
+            f"密文长度 {len(raw)} 不是块大小 {len(key)} 的整数倍"
+        )
+    inverse = hill_matrix_inverse(key)
+    return _hill_apply_bytes(raw, inverse)
+
+
+def _hill_decode_base64(text: str, *, urlsafe: bool = False) -> bytes | None:
+    compact = _compact_text(text)
+    if not compact or len(compact) % 4 == 1:
+        return None
+    padded = compact + "=" * (-len(compact) % 4)
+    try:
+        if urlsafe:
+            return base64.b64decode(padded, altchars=b"-_", validate=True)
+        return base64.b64decode(padded, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+
+
+def _hill_decode_ciphertext(
+    value: str | bytes | bytearray | memoryview,
+    encoding: str | None = None,
+) -> tuple[bytes, str]:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value), "raw_bytes"
+    if not isinstance(value, str):
+        raise TypeError("ciphertext 必须是字符串或 bytes")
+    text = value.strip()
+    if not text:
+        raise ValueError("ciphertext 不能为空")
+    label = (encoding or "auto").strip().lower().replace("_", "-")
+    if label in {"base64", "b64", "base-64"}:
+        decoded = _hill_decode_base64(text)
+        if decoded is None:
+            raise ValueError("ciphertext_encoding=base64，但密文无法解码")
+        return decoded, "base64"
+    if label in {"base64url", "b64url", "urlsafe-base64"}:
+        decoded = _hill_decode_base64(text, urlsafe=True)
+        if decoded is None:
+            raise ValueError("ciphertext_encoding=base64url，但密文无法解码")
+        return decoded, "base64url"
+    if label in {"hex", "base16"}:
+        if not _hex_eligible(text):
+            raise ValueError("ciphertext_encoding=hex，但密文不是合法 hex")
+        return bytes.fromhex(_compact_text(text)), "hex"
+    if label in {"raw", "latin-1", "latin1"}:
+        try:
+            return text.encode("latin-1"), "latin-1"
+        except UnicodeEncodeError as exc:
+            raise ValueError("ciphertext 包含无法用 latin-1 表示的字符") from exc
+    if label in {"utf-8", "utf8"}:
+        return text.encode("utf-8"), "utf-8"
+    if label not in {"auto", ""}:
+        raise ValueError(f"不支持的 ciphertext_encoding: {encoding!r}")
+    if _hex_eligible(text):
+        try:
+            raw = bytes.fromhex(_compact_text(text))
+            if raw:
+                return raw, "hex"
+        except ValueError:
+            pass
+    for urlsafe in (False, True):
+        raw = _hill_decode_base64(text, urlsafe=urlsafe)
+        if raw is not None:
+            return raw, "base64url" if urlsafe else "base64"
+    return text.encode("utf-8"), "utf-8"
+
+
+def _hill_cjk_count(text: str) -> int:
+    return sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
+
+
+def utf8_chinese_quality(value: str | bytes | bytearray | memoryview) -> dict[str, object]:
+    """Report whether bytes decode to convincing Chinese UTF-8 plaintext.
+
+    Trailing C0 control bytes are accepted as likely block padding and
+    stripped before judging printability, but they are never silently
+    removed from the actual cipher candidate. Internal controls, invalid
+    UTF-8, or mostly non-Han text make the candidate invalid.
+    """
+    if isinstance(value, str):
+        try:
+            raw = value.encode("utf-8")
+            full_text = value
+            strict = True
+        except UnicodeEncodeError:
+            raw = b""
+            full_text = ""
+            strict = False
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        try:
+            full_text = raw.decode("utf-8")
+            strict = True
+        except UnicodeDecodeError:
+            full_text = ""
+            strict = False
+    else:
+        raise TypeError("value 必须是 str 或 bytes")
+
+    reasons: list[str] = []
+    if not strict:
+        reasons.append("UTF-8 严格解码失败")
+    padding_chars = 0
+    visible = ""
+    visible_chars = 0
+    cjk_chars = 0
+    cjk_ratio = 0.0
+    printable_ratio = 0.0
+    common_hits = 0
+    if strict:
+        visible = full_text.rstrip(_HILL_TRAILING_PADDING)
+        padding_chars = len(full_text) - len(visible)
+        visible_chars = len(visible)
+        cjk_chars = _hill_cjk_count(visible)
+        cjk_ratio = cjk_chars / visible_chars if visible_chars else 0.0
+        printable = sum(
+            1
+            for char in visible
+            if char.isprintable() or char in "\r\n\t"
+        )
+        printable_ratio = printable / visible_chars if visible_chars else 0.0
+        common_hits = sum(visible.count(word) for word in _HILL_ZH_COMMON_WORDS)
+        if visible_chars < 2:
+            reasons.append("明文字符数过少")
+        if padding_chars > 16:
+            reasons.append(f"疑似伪填充过多（{padding_chars} 个尾部控制字符）")
+        if printable_ratio < 0.99:
+            reasons.append(f"可打印比例过低（{printable_ratio:.2f}）")
+        required_cjk = 2
+        if cjk_chars < required_cjk:
+            reasons.append("汉字数量不足")
+        min_ratio = 0.08 if visible_chars < 20 else 0.20
+        if cjk_ratio < min_ratio:
+            reasons.append(f"汉字比例过低（{cjk_ratio:.2f}）")
+        if visible_chars >= 160 and common_hits < 1:
+            reasons.append("未识别到常见中文词汇")
+
+    result: dict[str, object] = {
+        "valid": not reasons,
+        "strict_utf8": strict,
+        "padding_chars": padding_chars,
+        "visible_chars": visible_chars,
+        "cjk_chars": cjk_chars,
+        "cjk_ratio": round(cjk_ratio, 4),
+        "printable_ratio": round(printable_ratio, 4),
+        "common_word_hits": common_hits,
+    }
+    if reasons:
+        result["reasons"] = reasons
+    return result
+
+
+def _hill_english_wordset() -> set[str]:
+    words = set(_substitution_words())
+    words.update(COMMON_WORDS)
+    return words
+
+
+def _hill_english_quality(text: str) -> tuple[bool, float, int]:
+    """Word-break-based English score for solver early stopping only."""
+    words = _hill_english_wordset()
+    covered = 0
+    total = 0
+    for token in re.findall(r"[A-Za-z]+", text):
+        token = token.lower()
+        length = len(token)
+        if not length:
+            continue
+        total += length
+        best = [-1] * (length + 1)
+        best[0] = 0
+        for index in range(length):
+            if best[index] < 0:
+                continue
+            if best[index] > best[index + 1]:
+                best[index + 1] = best[index]
+            upper = min(length, index + 14)
+            for end in range(index + 1, upper + 1):
+                part = token[index:end]
+                known = (
+                    part in words
+                    or (len(part) == 1 and part in {"a", "i"})
+                    or (len(part) == 2 and part in _HILL_COMMON_TWO_LETTER_WORDS)
+                )
+                if known:
+                    score = best[index] + (end - index)
+                    if score > best[end]:
+                        best[end] = score
+        if best[length] > 0:
+            covered += best[length]
+    ratio = covered / total if total else 0.0
+    return (total >= 4 and ratio >= 0.6), round(ratio, 4), total
+
+
+_HILL_COMMON_TWO_LETTER_WORDS = frozenset(
+    {
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in",
+        "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up",
+        "us", "we",
+    }
+)
+
+
+def _hill_plaintext_quality(
+    text: str,
+    prompt: str | None = None,
+) -> tuple[bool, str, dict[str, object]]:
+    chinese = utf8_chinese_quality(text)
+    if chinese["valid"]:
+        return True, "chinese", {"chinese": chinese}
+    prompt_cjk = _hill_cjk_count(prompt or "")
+    english: dict[str, object] = {"ok": False, "ratio": 0.0, "total_letters": 0}
+    if prompt_cjk < 8:
+        visible = text.rstrip(_HILL_TRAILING_PADDING)
+        english_ok, ratio, total = _hill_english_quality(visible)
+        english = {
+            "ok": english_ok,
+            "ratio": ratio,
+            "total_letters": total,
+        }
+        if english_ok:
+            return True, "english", {"chinese": chinese, "english": english}
+    return False, "none", {"chinese": chinese, "english": english}
+
+
+def _hill_extract_known_plaintexts(prompt: str) -> list[str]:
+    found: list[str] = []
+    for match in _HILL_KNOWN_PLAINTEXT_RE.finditer(prompt):
+        found.append(match.group(1))
+    found.extend(_extract_known_plaintexts(prompt))
+    return _unique_strings(found)
+
+
+def _hill_clean_term(value: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    term = value.strip().strip(
+        " \t\r\n`'\"“”‘’「」『』《》()（）[]【】,，。;；:：、!?！？"
+    )
+    for prefix in _HILL_TERM_LEAD_STOP:
+        if term.startswith(prefix) and len(term) - len(prefix) >= 2:
+            term = term[len(prefix) :]
+            break
+    if len(term) < 2 or len(term) > 48:
+        return ""
+    if term in _HILL_TERM_STOPWORDS:
+        return ""
+    if not any(char.isalnum() for char in term):
+        return ""
+    return term
+
+
+def _hill_prompt_terms(prompt: str) -> list[str]:
+    text = str(prompt or "")
+    if not text.strip():
+        return []
+    cleaned = re.sub(r"https?://\S+", " ", text)
+    cleaned = re.sub(r"[A-Za-z0-9+/=_\-]{36,}", " ", cleaned)
+    raw_terms: list[str] = []
+    raw_terms.extend(_hill_extract_known_plaintexts(text))
+    raw_terms.extend(_extract_known_prefixes(text))
+    raw_terms.extend(match.group(1) for match in _HILL_ENTITY_RE.finditer(cleaned))
+    terms = [
+        cleaned_term
+        for item in raw_terms
+        if (cleaned_term := _hill_clean_term(item))
+    ]
+    return _unique_strings(terms)[:24]
+
+
+def hill_crib_candidates(prompt: str) -> list[str]:
+    """Extract explicit or likely plaintext cribs from a Hill prompt."""
+    return _hill_prompt_terms(prompt)
+
+
+def detect_block_structure(
+    data: str | bytes | bytearray | memoryview,
+    *,
+    widths: tuple[int, ...] | list[int] = (2, 3, 4, 5, 6),
+) -> dict[str, object]:
+    """Detect ECB-like repeated fixed-size blocks and their alignment.
+
+    Ciphertext collisions are strong evidence of a deterministic fixed-block
+    cipher. For n=4 and 440 blocks a true alignment produces many repeated
+    blocks while other offsets are accidental. The report remains a
+    heuristic: a printable cipher could repeat by chance.
+    """
+    raw = _hill_plain_bytes(data)
+    if len(raw) < 4:
+        return {
+            "detected": False,
+            "length": len(raw),
+            "best": None,
+            "widths": [],
+            "summary": "数据不足，无法检测固定块结构",
+        }
+    width_values: list[int] = []
+    for width in widths:
+        try:
+            candidate = int(width)
+        except (TypeError, ValueError):
+            continue
+        if 2 <= candidate <= 16 and candidate not in width_values:
+            width_values.append(candidate)
+    reports: list[dict[str, object]] = []
+    for width in width_values:
+        offsets: list[dict[str, object]] = []
+        for offset in range(width):
+            if len(raw) - offset < width:
+                blocks: list[bytes] = []
+            else:
+                blocks = [
+                    raw[index : index + width]
+                    for index in range(offset, len(raw) - width + 1, width)
+                ]
+            counts = Counter(blocks)
+            block_count = len(blocks)
+            duplicate_pairs = sum(
+                count * (count - 1) // 2
+                for count in counts.values()
+                if count > 1
+            )
+            repeated_blocks = sum(
+                count - 1 for count in counts.values() if count > 1
+            )
+            combined = block_count * (block_count - 1) // 2
+            expected = (
+                combined / float(256 ** width)
+                if combined and width <= 8
+                else 0.0
+            )
+            signal = duplicate_pairs / expected if expected else 0.0
+            top_gaps: list[dict[str, int]] = []
+            if duplicate_pairs:
+                positions: dict[bytes, list[int]] = {}
+                for index, block in enumerate(blocks):
+                    if counts[block] > 1:
+                        positions.setdefault(block, []).append(index)
+                gap_counts: Counter[int] = Counter()
+                for indices in positions.values():
+                    for left in range(len(indices)):
+                        for right in range(left + 1, len(indices)):
+                            gap_counts[indices[right] - indices[left]] += 1
+                top_gaps = [
+                    {"gap_blocks": gap, "pair_count": count}
+                    for gap, count in gap_counts.most_common(5)
+                ]
+            offsets.append(
+                {
+                    "offset": offset,
+                    "blocks": block_count,
+                    "duplicate_pairs": duplicate_pairs,
+                    "duplicate_rate": round(
+                        duplicate_pairs / combined if combined else 0.0, 6
+                    ),
+                    "repeated_blocks": repeated_blocks,
+                    "signal": round(signal, 3),
+                    "top_gaps": top_gaps,
+                }
+            )
+        if not offsets:
+            continue
+        best_offset = max(
+            offsets,
+            key=lambda item: (int(item["duplicate_pairs"]), -int(item["offset"])),
+        )
+        pair_values = sorted(
+            (int(item["duplicate_pairs"]) for item in offsets),
+            reverse=True,
+        )
+        second = pair_values[1] if len(pair_values) > 1 else 0
+        best_pairs = int(best_offset["duplicate_pairs"])
+        gap = best_pairs - second
+        gap_ratio = gap / best_pairs if best_pairs else 0.0
+        reports.append(
+            {
+                "width": width,
+                "best_offset": int(best_offset["offset"]),
+                "duplicate_pairs": best_pairs,
+                "duplicate_rate": best_offset["duplicate_rate"],
+                "alignment_gap": gap,
+                "alignment_gap_ratio": round(gap_ratio, 4),
+                "signal": best_offset["signal"],
+                "offsets": offsets,
+            }
+        )
+    eligible = [
+        item
+        for item in reports
+        if int(item["duplicate_pairs"]) >= 2
+        and float(item["alignment_gap_ratio"]) >= 0.25
+    ]
+    if eligible:
+        best = max(
+            eligible,
+            key=lambda item: (
+                float(item["alignment_gap_ratio"]),
+                float(item["signal"]),
+                int(item["width"]),
+            ),
+        )
+        width = int(best["width"])
+        offset = int(best["best_offset"])
+        pairs = int(best["duplicate_pairs"])
+        summary = (
+            f"检测到固定块重复：宽 {width} 字节、偏移 {offset}，"
+            f"重复块对齐 {pairs} 对（ECB/Hill 类分组密码特征）。"
+        )
+        detected = True
+    else:
+        best = None
+        detected = False
+        summary = "未检测到足够明确的固定块重复结构。"
+    return {
+        "detected": detected,
+        "length": len(raw),
+        "best": best,
+        "widths": reports,
+        "summary": summary,
+    }
+
+
+def _hill_choose_k_rows(
+    pairs: list[tuple[list[int], int]],
+    size: int,
+    cipher_blocks: object,
+    allowed_table: object,
+    np: object,
+    *,
+    top_k: int = 3,
+) -> list[list[int]]:
+    """Recover ranked candidate rows d of D (P = D·C mod 256) from crib equations.
+
+    Pure-Python GF(2) elimination first picks linearly independent rows (so
+    selected square subsets are guaranteed to have odd determinant), avoiding
+    combinatorial numpy retries on wrong offsets.  For rank `size-1` subsets the
+    solution is an affine line ``x_p + t * v_h`` (t in Z/256) — NOT the line
+    through the origin ``t * (x_p + v_h)``.  Remaining equations filter t
+    before text-byte scoring ranks the survivors on all ciphertext blocks.
+    Short cribs can leave several valid `t` values; returning up to `top_k`
+    distinct rows per free-column parametrization lets the caller disambiguate
+    via full-matrix invertibility and strict UTF-8 verification.
+    """
+    if len(pairs) < size - 1:
+        return []
+
+    basis: dict[int, list[int]] = {}
+    independent: list[tuple[list[int], int]] = []
+    for pair in pairs:
+        cur = [int(value) & 1 for value in pair[0]]
+        for col in sorted(basis):
+            if cur[col]:
+                cur = [a ^ b for a, b in zip(cur, basis[col])]
+        if not any(cur):
+            continue
+        piv = next(index for index, bit in enumerate(cur) if bit)
+        basis[piv] = cur
+        independent.append(pair)
+        if len(independent) >= size:
+            break
+    if len(independent) < size - 1:
+        return []
+
+    cipher_t = np.asarray(cipher_blocks, dtype=np.int64).T
+    table = np.asarray(allowed_table, dtype=np.uint8)
+
+    def _ranked_rows(candidates: object) -> list[tuple[int, list[int]]]:
+        if len(candidates) == 0:
+            return []
+        decrypted = (candidates @ cipher_t) % 256
+        scores = table[decrypted.astype(np.uint8)].sum(axis=1)
+        order = np.argsort(-scores, kind="stable")
+        ranked: list[tuple[int, list[int]]] = []
+        seen_local: set[tuple[int, ...]] = set()
+        for idx in order.tolist():
+            row = candidates[idx].tolist()
+            key = tuple(row)
+            if key in seen_local:
+                continue
+            seen_local.add(key)
+            ranked.append((int(scores[idx]), row))
+            if len(ranked) >= 2:
+                break
+        return ranked
+
+    if len(independent) >= size:
+        matrix = [
+            [int(value) % 256 for value in independent[i][0]]
+            for i in range(size)
+        ]
+        rhs = [int(independent[i][1]) % 256 for i in range(size)]
+        solution = _hill_solve_square(matrix, rhs)
+        if solution is not None and all(
+            sum(solution[j] * (int(vector[j]) % 256) for j in range(size)) % 256
+            == int(value) % 256
+            for vector, value in pairs
+        ):
+            return [solution]
+        # Inconsistent square subset (wrong offset); fall through to affine check.
+
+    basis_rows = independent[: size - 1]
+    scored_pool: dict[tuple[int, ...], int] = {}
+    for free_column in range(size):
+        columns = [column for column in range(size) if column != free_column]
+        matrix = [
+            [int(pair[0][column]) % 256 for column in columns]
+            for pair in basis_rows
+        ]
+        b_vec = [int(pair[1]) % 256 for pair in basis_rows]
+        a_free = [int(pair[0][free_column]) % 256 for pair in basis_rows]
+        part = _hill_solve_square(matrix, b_vec)
+        hom = _hill_solve_square(matrix, [(-value) % 256 for value in a_free])
+        if part is None or hom is None:
+            continue
+        p_vec = [0] * size
+        v_vec = [0] * size
+        for position, column in enumerate(columns):
+            p_vec[column] = part[position] % 256
+            v_vec[column] = hom[position] % 256
+        v_vec[free_column] = 1
+        ts = np.arange(256, dtype=np.int64)
+        candidate_array = (
+            ts[:, None] * np.asarray(v_vec, dtype=np.int64)[None, :]
+            + np.asarray(p_vec, dtype=np.int64)[None, :]
+        ) % 256
+        for vector, value in pairs:
+            mask = (
+                (candidate_array @ np.asarray(vector, dtype=np.int64)) % 256
+            ) == (int(value) % 256)
+            if not bool(mask.any()):
+                break
+            candidate_array = candidate_array[mask]
+        else:
+            for score, row in _ranked_rows(candidate_array):
+                key = tuple(row)
+                if key not in scored_pool or score > scored_pool[key]:
+                    scored_pool[key] = score
+    ordered = sorted(scored_pool.items(), key=lambda item: item[1], reverse=True)
+    return [list(key) for key, _score in ordered[:top_k]]
+
+
+def _hill_choose_k_row(
+    pairs: list[tuple[list[int], int]],
+    size: int,
+    cipher_blocks: object,
+    allowed_table: object,
+    np: object,
+) -> list[int] | None:
+    """Backward-compatible single-row wrapper around `_hill_choose_k_rows`."""
+    rows = _hill_choose_k_rows(
+        pairs,
+        size,
+        cipher_blocks,
+        allowed_table,
+        np,
+        top_k=1,
+    )
+    return rows[0] if rows else None
+
+
+def hill_split_padding(
+    data: bytes | bytearray | memoryview,
+    block_size: int,
+) -> tuple[bytes, bytes]:
+    """Split decrypted block bytes into ``(unpadded_bytes, pad_bytes)``.
+
+    Hill tasks that pad with PKCS#7 (e.g. a trailing ``0x01`` when the UTF-8
+    text length is n-1 mod n) or NUL bytes should keep exact block-length
+    replay in proofs while returning clean text to the user.  PKCS#7 tail
+    bytes are values 1..16 (ASCII control codes), which never appear as the
+    last byte of a Chinese character (UTF-8 trailing bytes are >= 0x80).
+    """
+    raw = bytes(data)
+    size = max(1, int(block_size))
+    if raw:
+        last = raw[-1]
+        max_k = min(len(raw), max(16, size))
+        if 1 <= last <= max_k and raw[-last:] == bytes([last]) * last:
+            head = raw[:-last].rstrip(b"\x00")
+            return head, raw[len(head):]
+    control = bytes(value for value in range(32) if value not in (9, 10, 13))
+    stripped = raw.rstrip(control)
+    return stripped, raw[len(stripped):]
+
+
+def hill_is_valid_padding(tail: bytes, block_size: int) -> bool:
+    """Return True when `tail` is plausible PKCS#7 or zero block padding."""
+    tail = bytes(tail)
+    if not tail:
+        return True
+    count = len(tail)
+    if count <= max(16, int(block_size) * 2) and tail == bytes([count]) * count:
+        return True
+    return all(value == 0 for value in tail)
+
+
+def hill_crib_solve(
+    cipher_bytes: str | bytes | bytearray | memoryview,
+    crib: str | bytes | bytearray | None = None,
+    *,
+    widths: tuple[int, ...] | list[int] = (2, 3, 4, 5),
+    ciphertext_encoding: str | None = None,
+    prompt: str | None = None,
+) -> dict[str, object]:
+    """Solve a Hill ECB ciphertext with a crib (mod 256, UTF-8 byte blocks).
+
+    Handles Z/256 ring non-field cases via (n-1)-equation affine lines, strips
+    PKCS#7/NUL tail padding into clean ``plaintext``, and keeps full-byte
+    re-encryption verification.  Returns the best candidate's fields at the
+    top level (backward compatible) plus all verified ``candidates``.
+    """
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError("hill_crib_solve 需要 numpy；请使用带 numpy 的 Python") from exc
+    raw, used_encoding = _hill_decode_ciphertext(cipher_bytes, ciphertext_encoding)
+    if not raw:
+        raise ValueError("ciphertext 为空")
+    width_values: list[int] = []
+    for width in widths:
+        try:
+            candidate = int(width)
+        except (TypeError, ValueError):
+            continue
+        if 2 <= candidate <= 8 and candidate not in width_values:
+            width_values.append(candidate)
+    if not width_values:
+        raise ValueError("widths 必须包含 2..8 的候选块大小")
+
+    crib_candidates: list[tuple[str, bytes]] = []
+    if crib is not None:
+        crib_bytes = _hill_plain_bytes(crib)
+        if not crib_bytes:
+            raise ValueError("crib 不能为空")
+        crib_candidates.append(("provided", crib_bytes))
+    if prompt:
+        for candidate in hill_crib_candidates(prompt)[:6]:
+            produced = candidate.encode("utf-8")
+            if produced and all(existing != produced for _, existing in crib_candidates):
+                crib_candidates.append((candidate, produced))
+    if not crib_candidates:
+        return {
+            "found": False,
+            "widths_tried": width_values,
+            "note": "未提供 crib，题面中也未提取到明确的已知明文/实体片段",
+        }
+
+    detected = detect_block_structure(raw, widths=width_values)
+    detected_width = None
+    best = detected.get("best")
+    if isinstance(best, dict):
+        try:
+            detected_width = int(best["width"])
+        except (TypeError, ValueError, KeyError):
+            detected_width = None
+    ordered_widths = (
+        ([detected_width] if detected_width in width_values else [])
+        + [width for width in width_values if width != detected_width]
+    )
+    allowed_table = np.frombuffer(_HILL_ALLOWED_TABLE, dtype=np.uint8)
+    found_items: list[dict[str, object]] = []
+    seen_plain: set[str] = set()
+    identity_widths = {
+        width: [[1 if r == c else 0 for c in range(width)] for r in range(width)]
+        for width in ordered_widths
+    }
+
+    for width in ordered_widths:
+        if len(raw) % width:
+            continue
+        cipher_blocks = (
+            np.frombuffer(raw, dtype=np.uint8).reshape(-1, width).astype(np.int64)
+        )
+        block_count = int(cipher_blocks.shape[0])
+        min_row_ratio = 0.80 if block_count >= 20 else 0.65
+        for _source, crib_bytes in crib_candidates:
+            crib_length = len(crib_bytes)
+            if crib_length < width - 1:
+                continue
+            pair_limit = min(crib_length, max(width * 4, 24))
+            for start in range(0, len(raw) - crib_length + 1):
+                row_options: list[list[list[int]]] = []
+                possible = True
+                for row_index in range(width):
+                    pairs: list[tuple[list[int], int]] = []
+                    for offset_in_crib in range(crib_length):
+                        global_index = start + offset_in_crib
+                        if global_index % width == row_index:
+                            pairs.append(
+                                (
+                                    cipher_blocks[global_index // width].tolist(),
+                                    int(crib_bytes[offset_in_crib]),
+                                )
+                            )
+                    chosen_list = _hill_choose_k_rows(
+                        pairs,
+                        width,
+                        cipher_blocks,
+                        allowed_table,
+                        np,
+                        top_k=3,
+                    )
+                    viable = []
+                    for chosen in chosen_list:
+                        decrypted_row = (
+                            np.asarray(chosen, dtype=np.int64) @ cipher_blocks.T
+                        ) % 256
+                        row_score = int(
+                            allowed_table[decrypted_row.astype(np.uint8)].sum()
+                        )
+                        if row_score >= block_count * min_row_ratio:
+                            viable.append(chosen)
+                    if not viable:
+                        possible = False
+                        break
+                    row_options.append(viable)
+                if not possible:
+                    continue
+                # Try combinations ordered by closeness to each row's best score
+                # (not lexicographic product which only varies the last row).
+                index_combos = sorted(
+                    product(*[range(len(options)) for options in row_options]),
+                    key=lambda idx_tuple: (sum(idx_tuple), idx_tuple),
+                )[:24]
+                combos_iter = (
+                    tuple(row_options[i][idx_combos_col] for i, idx_combos_col in enumerate(choice))
+                    for choice in index_combos
+                )
+                for rows_tuple in combos_iter:
+                    rows = [list(row) for row in rows_tuple]
+                    if rows == identity_widths[width]:
+                        continue
+                    try:
+                        key_matrix = hill_matrix_inverse(rows)
+                    except ValueError:
+                        continue
+                    if key_matrix == identity_widths[width]:
+                        continue
+                    decrypt_matrix = rows
+                    plain_full = _hill_apply_bytes(raw, decrypt_matrix)
+                    if _hill_apply_bytes(plain_full, key_matrix) != raw:
+                        continue
+                    unpadded, pad_bytes = hill_split_padding(plain_full, width)
+                    try:
+                        plaintext = unpadded.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    if plaintext in seen_plain:
+                        continue
+                    quality_ok, quality_mode, quality_detail = _hill_plaintext_quality(
+                        plaintext,
+                        prompt,
+                    )
+                    if not quality_ok:
+                        continue
+                    terms = _hill_prompt_terms(prompt) if prompt else []
+                    entity_hits = [term for term in terms if term in plaintext]
+                    chinese_detail = (
+                        quality_detail.get("chinese", {})
+                        if isinstance(quality_detail, dict)
+                        else {}
+                    )
+                    cjk_score = float(chinese_detail.get("cjk_ratio", 0.0))
+                    seen_plain.add(plaintext)
+                    found_items.append(
+                        {
+                            "found": True,
+                            "width": width,
+                            "n": width,
+                            "offset": start,
+                            "crib_used": _source,
+                            "ciphertext_encoding": used_encoding,
+                            "key_matrix": key_matrix,
+                            "decrypt_matrix": decrypt_matrix,
+                            "plaintext": plaintext,
+                            "raw_plaintext_hex": plain_full.hex(),
+                            "padding_hex": pad_bytes.hex(),
+                            "quality_mode": quality_mode,
+                            "quality": quality_detail,
+                            "quality_rank": cjk_score,
+                            "prompt_entity_terms": terms,
+                            "prompt_entity_hits": entity_hits,
+                            "block_structure": {
+                                "detected": bool(detected.get("detected")),
+                                "best_width": detected_width,
+                            },
+                        }
+                    )
+                    break
+            if found_items:
+                break
+        if found_items:
+            break
+
+    if found_items:
+        found_items.sort(
+            key=lambda item: (float(item["quality_rank"]), len(str(item["plaintext"]))),
+            reverse=True,
+        )
+        top = dict(found_items[0])
+        top["candidates"] = found_items
+        return top
+    return {
+        "found": False,
+        "widths_tried": ordered_widths,
+        "ciphertext_encoding": used_encoding,
+        "block_structure": {
+            "detected": bool(detected.get("detected")),
+            "best_width": detected_width,
+            "summary": detected.get("summary"),
+        },
+        "note": (
+            "未找到同时满足严格 UTF-8、中文/英文质量与双向重加密的 Hill 候选；"
+            "可显式传入更可靠的 crib（如题面出现的公司名/地名/明确已知前缀）后重试。"
+        ),
+    }
+
+
+def proof_hill(
+    ciphertext: str,
+    plaintext: str | bytes | bytearray | None = None,
+    key_matrix: object | None = None,
+    decrypt_matrix: object | None = None,
+    *,
+    ciphertext_encoding: str | None = None,
+    prompt: str | None = None,
+    crib: str | None = None,
+    answer_candidate: str | None = None,
+    heuristic_only: bool = False,
+) -> dict[str, object]:
+    """Build a runtime-verifiable Hill proof from a solved matrix and text.
+
+    `candidate` is always the clean (padding-stripped) UTF-8 text.  Exact
+    block-length bidirectional replay is preserved via `padding_hex` inside
+    `crypto_proof`: ``D·C == candidate_utf8 + pad_bytes`` and ``K·P_pad == C``.
+    """
+    if not isinstance(ciphertext, str) or not ciphertext.strip():
+        raise ValueError("ciphertext 必须是非空字符串")
+    if prompt is not None:
+        compact_prompt = _compact_text(prompt)
+        if _compact_text(ciphertext.strip()) not in compact_prompt:
+            raise ValueError("proof 的 ciphertext 未出现在题目 prompt 中")
+    if key_matrix is None and decrypt_matrix is None:
+        raise ValueError("必须提供 key_matrix 或 decrypt_matrix")
+    try:
+        if key_matrix is not None:
+            key = _hill_matrix(key_matrix, "key_matrix")
+        else:
+            key = hill_matrix_inverse(_hill_matrix(decrypt_matrix, "decrypt_matrix"))
+        size = len(key)
+        if decrypt_matrix is not None:
+            decrypt = _hill_matrix(decrypt_matrix, "decrypt_matrix")
+            if len(decrypt) != size:
+                raise ValueError("key_matrix 与 decrypt_matrix 阶数不一致")
+            if hill_matrix_inverse(decrypt) != key:
+                raise ValueError("key_matrix 与 decrypt_matrix 不是互逆矩阵")
+        else:
+            decrypt = hill_matrix_inverse(key)
+    except ValueError:
+        raise
+    identity = [[1 if row == column else 0 for column in range(size)] for row in range(size)]
+    if key == identity:
+        raise ValueError("Hill 密钥不能是单位矩阵（没有加密意义）")
+    raw, used_encoding = _hill_decode_ciphertext(ciphertext, ciphertext_encoding)
+    if not raw or len(raw) % size:
+        raise ValueError(f"密文字节长度 {len(raw)} 不是非零整数块大小 {size} 的整数倍")
+
+    # Ground-truth full block decryption (includes any tail padding bytes).
+    replayed_plain = _hill_apply_bytes(raw, decrypt)
+    unpadded, pad_bytes = hill_split_padding(replayed_plain, size)
+    if plaintext is not None:
+        if isinstance(plaintext, str):
+            given_bytes = plaintext.encode("utf-8")
+        elif isinstance(plaintext, (bytes, bytearray, memoryview)):
+            given_bytes = bytes(plaintext)
+        else:
+            raise TypeError("plaintext 必须是 str、bytes 或 None")
+        given_clean, _ = hill_split_padding(given_bytes, size)
+        if given_clean != unpadded:
+            raise ValueError(
+                "传入的 plaintext 与用矩阵实际解出的明文不一致；请以矩阵解密结果为准"
+            )
+    try:
+        candidate = unpadded.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Hill 解密后的未填充明文不是严格 UTF-8") from exc
+    if not candidate:
+        raise ValueError("Hill 解密后的未填充明文为空")
+    quality_ok, quality_mode, quality_detail = _hill_plaintext_quality(candidate, prompt)
+    if not quality_ok:
+        raise ValueError(
+            "Hill 明文的独立文本质量校验失败；拒绝把整段不可读字节伪装成精确结果"
+        )
+    terms = _hill_prompt_terms(prompt) if prompt else []
+    entity_hits = [term for term in terms if term in candidate]
+    # Bidirectional matrix replay on hundreds of high-entropy bytes + strict
+    # UTF-8 quality is already conclusive math proof. Entity-term lists are
+    # noisy prompt heuristics and must NOT veto a mathematically exact solve.
+    normalized_answer: str | None = None
+    if answer_candidate is not None:
+        if not isinstance(answer_candidate, str) or not answer_candidate.strip():
+            raise ValueError("answer_candidate 必须是非空字符串")
+        normalized_answer = answer_candidate.strip()
+        if normalized_answer not in candidate:
+            raise ValueError("answer_candidate 必须来自解密后的明文")
+    return _proof_envelope(
+        candidate=candidate,
+        ciphertext=ciphertext,
+        kind="hill",
+        parameters={
+            "width": size,
+            "n": size,
+            "key_matrix": key,
+            "decrypt_matrix": decrypt,
+            "ciphertext_encoding": used_encoding,
+            "ciphertext_bytes_hex": raw.hex(),
+            "padding_hex": pad_bytes.hex(),
+            "answer_candidate": normalized_answer,
+            "quality_mode": quality_mode,
+            "prompt_entity_terms": terms,
+            "prompt_entity_hits": entity_hits,
+            "crib": crib,
+        },
+        heuristic_only=heuristic_only,
+        mechanical_replay=False,
+        prompt=prompt,
+        extra_evidence={
+            "hill_quality": quality_mode,
+            "strict_utf8": True,
+        },
+        force_strong=not heuristic_only,
+    )
+
+
+_HILL_ROW_LIST_RE = re.compile(r"\[\s*-?\d+(?:\s*,\s*-?\d+)+\s*\]")
+
+
+def extract_ciphertext_token(prompt: str) -> str | None:
+    """Extract the exact Base64 or hex ciphertext token from a prompt.
+
+    Never retype ciphertext by hand: feed this returned string straight into
+    `proof_hill` / `solve_hill_prompt` so token identity with the prompt is kept.
+    """
+    if not isinstance(prompt, str) or not prompt:
+        return None
+    pool = prompt
+    block_match = re.search(
+        r"密文[^\n:：]{0,12}[:：]\s*([\s\S]+?)(?:\n\s*\n|\n\s*问题|\n\s*问[:：]|$)",
+        prompt,
+    )
+    if block_match:
+        pool = block_match.group(1)
+    tokens = re.findall(r"[A-Za-z0-9+/]{60,}={0,2}", pool)
+    tokens.extend(re.findall(r"\b(?:[0-9a-fA-F]{2}){30,}\b", pool))
+    if not tokens and pool is not prompt:
+        tokens = re.findall(r"[A-Za-z0-9+/]{60,}={0,2}", prompt)
+        tokens.extend(re.findall(r"\b(?:[0-9a-fA-F]{2}){30,}\b", prompt))
+    if not tokens:
+        return None
+    tokens.sort(key=len, reverse=True)
+    return tokens[0]
+
+
+def extract_hill_clues(prompt: str) -> dict[str, object]:
+    """Extract optional Hill clues from a prompt.
+
+    Hill task statements vary: some give the key matrix, some give matrix order
+    `n` and/or known plaintext, and many give none of them.  Returns whatever
+    is explicitly present (`width`, `key_matrix`, `key_role`, `modulus`,
+    `known_plaintexts`, `question`) without inventing missing clues.
+    """
+    import ast
+
+    text = prompt or ""
+    width: int | None = None
+    for pattern in (
+        r"([2-8])\s*阶",
+        r"\bn\s*=\s*([2-8])\b",
+        r"\b([2-8])\s*[×xX*]\s*\1\b",
+        r"块长(?:度)?\s*(?:为|是|[:：=])?\s*([2-8])",
+        r"(?:矩阵阶数|阶数|矩阵大小)\s*(?:为|是|[:：=])?\s*([2-8])",
+    ):
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            width = int(match.group(1))
+            break
+
+    modulus = 256
+    mod_match = re.search(r"(?:模\s*|mod(?:ulus)?\s*[:=]?\s*)(\d{2,5})", text, flags=re.IGNORECASE)
+    if mod_match:
+        modulus = int(mod_match.group(1))
+
+    key_matrix: list[list[int]] | None = None
+    key_role = "unknown"
+    matrix_position: int | None = None
+    row_matches = list(_HILL_ROW_LIST_RE.finditer(text))
+    group_start = 0
+    while group_start < len(row_matches):
+        rows: list[list[int]] = []
+        first_pos = row_matches[group_start].start()
+        cursor = group_start
+        while cursor < len(row_matches):
+            match = row_matches[cursor]
+            if cursor > group_start:
+                between = text[previous_end:match.start()]
+                if re.search(r"[^\s,\]\[\d]", between) or len(between) > 80:
+                    break
+            try:
+                row_value = ast.literal_eval(match.group(0))
+            except (ValueError, SyntaxError):
+                break
+            if not isinstance(row_value, list) or not row_value:
+                break
+            rows.append([int(value) % 256 for value in row_value])
+            previous_end = match.end()
+            cursor += 1
+        size = len(rows[0]) if rows else 0
+        if size in range(2, 9) and len(rows) == size:
+            key_matrix = rows
+            matrix_position = first_pos
+            break
+        group_start += 1
+
+    if key_matrix is None and width is not None:
+        # Flat list like "密钥矩阵：[a0, a1, ..., a_{n*n}]" when row lists are absent.
+        for flat_match in re.finditer(r"\[(\s*-?\d+(?:\s*,\s*-?\d+){3,}\s*)\]", text):
+            values = [int(part) % 256 for part in flat_match.group(1).split(",")]
+            if len(values) == width * width:
+                key_matrix = [
+                    values[row * width : (row + 1) * width]
+                    for row in range(width)
+                ]
+                matrix_position = flat_match.start()
+                break
+
+    if key_matrix is not None and matrix_position is not None:
+        prefix = text[max(0, matrix_position - 80) : matrix_position]
+        if re.search(r"解密矩阵|逆矩阵|反矩阵|decrypt(?:ion)?\s+matrix|inverse\s+matrix", prefix, flags=re.IGNORECASE):
+            key_role = "decryption"
+        else:
+            key_role = "encryption"
+
+    known_plaintexts = _hill_extract_known_plaintexts(text)
+    question_match = re.search(r"(?:^|\n)\s*(?:问题|题目问题|Question)\s*[:：]\s*(.+)", text)
+    question = question_match.group(1).strip() if question_match else None
+    return {
+        "width": width,
+        "modulus": modulus,
+        "key_matrix": key_matrix,
+        "key_role": key_role,
+        "known_plaintexts": known_plaintexts,
+        "question": question,
+    }
+
+
+def _hill_matrix_apply_mod(
+    data: bytes,
+    matrix: list[list[int]],
+    modulus: int,
+) -> bytes:
+    """Apply a square matrix modulo an arbitrary modulus to packed integers."""
+    size = len(matrix)
+    if modulus == 256 and all(0 <= value < 256 for row in matrix for value in row):
+        return _hill_apply_bytes(data, matrix)
+    # General modulus (e.g. mod 26 letter-based Hill): map input bytes mod M.
+    out = bytearray()
+    for start in range(0, len(data), size):
+        block = [data[index] % modulus for index in range(start, start + size)]
+        for row in matrix:
+            value = sum(row[col] * block[col] for col in range(size)) % modulus
+            out.append(value)
+    return bytes(out)
+
+
+def hill_decrypt_with_key(
+    ciphertext: str | bytes,
+    key_matrix: object | None = None,
+    decrypt_matrix: object | None = None,
+    *,
+    key_role: str = "auto",
+    ciphertext_encoding: str | None = None,
+    prompt: str | None = None,
+) -> dict[str, object]:
+    """Decrypt Hill ciphertext when a key matrix is supplied (mod 256 UTF-8).
+
+    Handles encryption vs decryption matrix ambiguity (`key_role`) and both
+    vector conventions (`P = K^{-1} C` column convention and `C_row = P_row K`
+    row convention) by trying the candidate orientations and ranking plaintext
+    quality, returning a runtime-replayable `proof` for the winning matrix.
+    """
+    raw, used_encoding = _hill_decode_ciphertext(ciphertext, ciphertext_encoding)
+    cipher_text_for_proof = (
+        ciphertext.strip()
+        if isinstance(ciphertext, str) and ciphertext.strip()
+        else base64.b64encode(raw).decode("ascii")
+    )
+    decrypt_candidates: list[tuple[str, str, list[list[int]], list[list[int]]]] = []
+    if decrypt_matrix is not None:
+        matrix_d = _hill_matrix(decrypt_matrix, "decrypt_matrix")
+        decrypt_candidates.append(("given_decrypt_matrix", "column", matrix_d, hill_matrix_inverse(matrix_d)))
+    if key_matrix is not None:
+        matrix_k = _hill_matrix(key_matrix, "key_matrix")
+        inverse_k = hill_matrix_inverse(matrix_k)
+        transpose = lambda m: [[m[c][r] for c in range(len(m))] for r in range(len(m))]
+        if key_role in ("auto", "encryption"):
+            # Column vector convention C = K·P
+            decrypt_candidates.append(("column_key", "column", inverse_k, matrix_k))
+            # Row vector convention C_row = P_row·K  <=>  P = (K^{-1})^T·C
+            eff_k_row = transpose(matrix_k)
+            decrypt_candidates.append(("row_key", "row", transpose(inverse_k), eff_k_row))
+        if key_role in ("auto", "decryption"):
+            decrypt_candidates.append(("direct_decrypt_matrix", "column", matrix_k, inverse_k))
+
+    seen_matrices: set[tuple[tuple[int, ...], ...]] = set()
+    best: dict[str, object] | None = None
+    best_score = -1.0
+    for label, orientation, matrix_d, matrix_k_eff in decrypt_candidates:
+        signature = tuple(tuple(row) for row in matrix_d)
+        if signature in seen_matrices:
+            continue
+        seen_matrices.add(signature)
+        try:
+            proof_env = proof_hill(
+                cipher_text_for_proof,
+                None,
+                key_matrix=matrix_k_eff,
+                decrypt_matrix=matrix_d,
+                ciphertext_encoding=used_encoding,
+                prompt=prompt,
+            )
+        except ValueError:
+            continue
+        candidate = str(proof_env["candidate"])
+        inner = proof_env["crypto_proof"]
+        quality_detail = inner.get("quality_detail") if isinstance(inner, dict) else None
+        # Recompute quality detail dict directly for deterministic ranking.
+        chinese = utf8_chinese_quality(candidate)
+        score = float(chinese.get("cjk_ratio", 0.0)) * 100.0 + float(chinese.get("common_word_hits", 0)) * 1.5
+        if score > best_score:
+            best_score = score
+            best = {
+                "found": True,
+                "method": "given_key",
+                "orientation_mode": label,
+                "vector_convention": orientation,
+                "width": len(matrix_k_eff),
+                "n": len(matrix_k_eff),
+                "key_matrix": inner["key_matrix"],
+                "decrypt_matrix": inner["decrypt_matrix"],
+                "plaintext": candidate,
+                "padding_hex": inner.get("padding_hex", ""),
+                "ciphertext_encoding": used_encoding,
+                "proof": proof_env,
+            }
+    if best is not None:
+        return best
+    raise ValueError(
+        "给定密钥/解密矩阵的所有常用方向约定下，解密结果均未通过严格 UTF-8 与文本质量校验；"
+        "请检查矩阵是否抄录正确或是否属于其他模数。"
+    )
+
+
+def hill_quantity_claims(plaintext: str) -> list[dict[str, str]]:
+    """List numeric+unit claims in a decrypted text with local context.
+
+    Chinese business-style puzzles often plant distractor numbers (e.g. a
+    mismatched order's 27 units vs the contracted 30 units).  Returning all
+    clauses with numbers helps the model pick the clause that answers the
+    question rather than the first number it sees.
+    """
+    text = str(plaintext or "")
+    claims: list[dict[str, str]] = []
+    pattern = re.compile(
+        r"([0-9]+(?:\.[0-9]+)?|[一二两三四五六七八九十百千万零〇]+)\s*"
+        r"(万元|亿元|元|台|个|件|套|户|人|名|千米|公里|米|吨|千克|公斤|克|升|毫升|小时|分钟|个月|年|月|天|日|次|份|箱|包|瓶|张|本|辆|架|座|%)"
+    )
+    for match in pattern.finditer(text):
+        left = max(text.rfind(mark, 0, match.start()) for mark in ("。", "；", "\n", "！", "？")) + 1
+        right_candidates = [pos for mark in ("。", "；", "\n", "！", "？") if (pos := text.find(mark, match.end())) != -1]
+        right = min(right_candidates) if right_candidates else min(len(text), match.end() + 45)
+        left = max(left, match.start() - 28)
+        right = min(right, match.end() + 55)
+        claims.append(
+            {
+                "value": match.group(1),
+                "unit": match.group(2),
+                "context": text[left:right].strip(),
+            }
+        )
+    return claims
+
+
+def solve_hill_prompt(
+    prompt: str,
+    *,
+    ciphertext: str | None = None,
+    crib: str | bytes | None = None,
+    key_matrix: object | None = None,
+    decrypt_matrix: object | None = None,
+    width: int | None = None,
+    ciphertext_encoding: str | None = None,
+    write_proof_file: str | None = None,
+) -> dict[str, object]:
+    """One-call Hill solver handling given-key / given-order / crib-only tasks.
+
+    Returns a dict with `found`, `plaintext`, `width`, `key_matrix`,
+    `decrypt_matrix`, `ciphertext_used`, `quantity_claims`, and (when strong)
+    `proof` ready to print for `<crypto_proof>`.  When `write_proof_file` is
+    given, also writes the runtime proof JSON to that path so it can be listed
+    in `finish` `outputs` when the task expects files.
+    """
+    import json as _json
+    from pathlib import Path as _Path
+
+    clues = extract_hill_clues(prompt)
+    cipher_text = ciphertext.strip() if isinstance(ciphertext, str) and ciphertext.strip() else extract_ciphertext_token(prompt)
+    if not cipher_text:
+        return {
+            "found": False,
+            "clues": clues,
+            "error": "未从题面提取到 Base64/hex 密文；请通过 ciphertext 参数显式传入密文文本",
+        }
+
+    used_key = key_matrix if key_matrix is not None else clues.get("key_matrix")
+    used_decrypt = decrypt_matrix
+    used_width = width if width is not None else clues.get("width")
+    result: dict[str, object]
+    if used_key is not None or used_decrypt is not None:
+        key_role = clues.get("key_role") if (key_matrix is None and decrypt_matrix is None and isinstance(clues.get("key_role"), str)) else "auto"
+        if used_decrypt is not None:
+            result = hill_decrypt_with_key(
+                cipher_text,
+                decrypt_matrix=used_decrypt,
+                ciphertext_encoding=ciphertext_encoding,
+                prompt=prompt,
+            )
+        else:
+            result = hill_decrypt_with_key(
+                cipher_text,
+                key_matrix=used_key,
+                key_role=str(key_role or "auto"),
+                ciphertext_encoding=ciphertext_encoding,
+                prompt=prompt,
+            )
+    else:
+        widths = [int(used_width)] if used_width else [2, 3, 4, 5]
+        if used_width and int(used_width) not in (2, 3, 4, 5):
+            widths.append(4)
+        crib_items: list[str | bytes] = []
+        if crib is not None:
+            crib_items.append(crib)
+        else:
+            for known in clues.get("known_plaintexts") or []:
+                crib_items.append(known)
+        last_miss: dict[str, object] | None = None
+        for one_crib in (crib_items or [None]):
+            solved = hill_crib_solve(
+                cipher_text,
+                crib=one_crib,
+                widths=tuple(dict.fromkeys(widths)),
+                ciphertext_encoding=ciphertext_encoding,
+                prompt=prompt,
+            )
+            if solved.get("found"):
+                try:
+                    proof_env = proof_hill(
+                        cipher_text,
+                        solved["plaintext"],
+                        key_matrix=solved["key_matrix"],
+                        decrypt_matrix=solved["decrypt_matrix"],
+                        ciphertext_encoding=ciphertext_encoding,
+                        prompt=prompt,
+                        crib=one_crib if isinstance(one_crib, str) else (one_crib.decode("utf-8", "ignore") if one_crib else None),
+                    )
+                except ValueError as exc:
+                    last_miss = {"found": False, "error": str(exc), "candidate": solved}
+                    continue
+                solved["method"] = "crib_solve"
+                solved["proof"] = proof_env
+                solved["ciphertext_used"] = cipher_text
+                solved["clues"] = clues
+                solved["question"] = clues.get("question")
+                solved["quantity_claims"] = hill_quantity_claims(str(solved["plaintext"]))
+                if write_proof_file:
+                    _Path(write_proof_file).write_text(
+                        _json.dumps(proof_env, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                return solved
+            last_miss = solved
+        return {
+            "found": False,
+            "clues": clues,
+            "ciphertext_used": cipher_text,
+            "error": "自动 crib 求解未命中；若题目给出了已知明文前缀/开头，请用 crib 参数显式传入",
+            "last_attempt": last_miss,
+        }
+
+    result["ciphertext_used"] = cipher_text
+    result["clues"] = clues
+    result["question"] = clues.get("question")
+    result["quantity_claims"] = hill_quantity_claims(str(result["plaintext"]))
+    if write_proof_file:
+        _Path(write_proof_file).write_text(
+            _json.dumps(result["proof"], ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return result
+
+
 __all__ = [
     "ANALYSIS_ONLY_METHODS",
     "CRIB_SOURCES",
@@ -2687,6 +4259,20 @@ __all__ = [
     "fermat_factor",
     "fingerprint_text",
     "frequency",
+    "detect_block_structure",
+    "hill_apply_matrix",
+    "hill_crib_candidates",
+    "hill_crib_solve",
+    "hill_decrypt",
+    "hill_decrypt_with_key",
+    "hill_encrypt",
+    "hill_is_valid_padding",
+    "hill_matrix_inverse",
+    "hill_quantity_claims",
+    "hill_split_padding",
+    "extract_ciphertext_token",
+    "extract_hill_clues",
+    "solve_hill_prompt",
     "heuristic_guide",
     "identify_hash",
     "index_of_coincidence",
@@ -2701,6 +4287,7 @@ __all__ = [
     "proof_atbash",
     "proof_caesar",
     "proof_encoding_chain",
+    "proof_hill",
     "proof_rail_fence",
     "proof_rsa",
     "proof_substitution",
@@ -2722,6 +4309,7 @@ __all__ = [
     "vigenere",
     "vigenere_break",
     "vigenere_known_prefix",
+    "utf8_chinese_quality",
     "xor_bytes",
     "xor_single_byte",
 ]

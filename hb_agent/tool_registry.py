@@ -66,7 +66,9 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "run_python",
             "description": (
                 "用 Python 解释器执行代码。适合生成/解析 Office 文件、"
-                "数据处理、复杂计算和运行脚本。"
+                "数据处理、复杂计算和运行脚本。注意：每次调用都是全新子进程，"
+                "上一次调用的变量和 import 不会保留；跨步骤复用的数据请写入工作目录文件，"
+                "或把完整逻辑写进同一个脚本一次运行（长计算可设更大 timeout 或写成 .py 文件执行）。"
             ),
             "parameters": {
                 "type": "object",
@@ -114,7 +116,9 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "无法完成验证时才说明不确定性或缺口。"
                 "可选 status 用于显式声明收尾性质：exact（确定性结论）或 partial"
                 "（存在未验证候选/缺口；文本中未写“partial”也按 partial 处理）。"
-                "outputs 列出所有需要提交的文件及文字简介。"
+                "outputs 列出所有需要提交的文件及文字简介：若题目要求把结果写入文件"
+                "（如 result5.json / answer.txt）或交付脚本、报告，必须先用 write_file 或 run_python"
+                "在工作目录真实生成文件，再在 outputs 中列出相对路径，不能只在 answer 里回答而传 []。"
             ),
             "parameters": {
                 "type": "object",
@@ -125,17 +129,20 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "outputs": {
                         "type": "array",
-                        "description": "交付文件列表，无文件时传 []",
+                        "description": (
+                            "交付文件列表（path 必须是工作目录内的相对路径，禁止绝对路径或盘符）；"
+                            "确实无任何文件交付时才传 []"
+                        ),
                         "items": {
                             "type": "object",
                             "properties": {
                                 "path": {
                                     "type": "string",
-                                    "description": "文件路径，相对工作目录",
+                                    "description": "文件路径，相对工作目录（如 result5.json 或 out/report.md）",
                                 },
                                 "content": {
                                     "type": "string",
-                                    "description": "文件内容的文字简介",
+                                    "description": "非空文字简介，说明文件包含什么结果",
                                 },
                             },
                             "required": ["path", "content"],

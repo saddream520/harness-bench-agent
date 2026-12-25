@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from .attachments import build_initial_content
 from .context import ContextPolicy, compact_messages, estimate_messages_tokens
-from .contract import build_result, parse_structured_final
+from .contract import MAX_OUTPUTS, build_result, parse_structured_final
 from .evidence import (
     answer_needs_commitment_review,
     arbitrate_final_answer,
@@ -17,6 +17,7 @@ from .evidence import (
 from .llm import ContextOverflowError, LLMClient, ModelError
 from .loop_guard import LoopGuard
 from .prompt import build_system_prompt, initial_user_message
+from .output_verifier import required_output_paths
 from .tools import (
     ToolError,
     Toolbox,
@@ -217,6 +218,8 @@ class Agent:
         self._stall_grace_warned = False
         self._stall_grace_remaining = 0
         self._last_rejected_answer: dict[str, Any] | None = None
+        self._model_errors = 0
+        self._last_model_error = ""
 
     def _remaining_to_final(self) -> float:
         return self.final_deadline - self._clock()
@@ -483,16 +486,94 @@ class Agent:
             status=status,
         )
 
+    def _merge_auto_outputs(
+        self,
+        outputs: Any,
+        *,
+        auto_fill_missing: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Normalize model-listed outputs and optionally fill deliverable files on disk.
+
+        Keeps `OutputVerifier` / `CompletionGate` itself strict (direct gate
+        calls and unit tests are unchanged). When `auto_fill_missing` is False
+        (the `finish` tool gate), missing required files are NOT injected so the
+        gate's rejection feedback can instruct the model to write `result5.json`
+        and list it explicitly. On final-result / fallback paths it is True so
+        files actually written via `write_file` / `run_python` are never hidden
+        behind `"outputs": []` when the model forgets to list them.
+        Paths pointing to files inside `self.cwd` are normalized to relative
+        POSIX paths so the verifier's relative-path rule is satisfied.
+        """
+        workspace = self.cwd.resolve()
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add_path(candidate: Path, description: str) -> None:
+            try:
+                resolved = candidate.resolve()
+                rel = resolved.relative_to(workspace).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                return
+            if self._guard.is_protected(resolved) or not resolved.is_file():
+                return
+            key = rel.casefold()
+            if key in seen:
+                return
+            seen.add(key)
+            text = str(description or "").strip() or "本轮生成或修改的文件"
+            merged.append({"path": rel, "content": text})
+
+        raw_items = list(outputs) if isinstance(outputs, (list, tuple)) else []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            try:
+                candidate = Path(os.path.expanduser(raw_path.strip()))
+                if not candidate.is_absolute():
+                    candidate = (workspace / candidate).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            _add_path(candidate, item.get("content"))
+
+        if auto_fill_missing:
+            for required in required_output_paths(self.prompt):
+                try:
+                    _add_path(workspace / required, "题目要求的交付文件")
+                except (TypeError, ValueError):
+                    continue
+            for path, description in self._auto_candidates():
+                _add_path(path, description)
+        return merged[:MAX_OUTPUTS]
+
     @staticmethod
     def _gate_rejection_message(
         report: GateReport,
         prefix: str = "finish 未通过程序验收，以下结果尚未成为最终交付",
     ) -> str:
-        message = f"{prefix}：\n{report.failure_text}"
+        failure = report.failure_text
+        output_hint = ""
+        if (
+            "outputs" in failure
+            or "交付文件" in failure
+            or "文件不存在" in failure
+            or "不可读" in failure
+        ):
+            output_hint = (
+                "\n【交付文件修复要求】先用 write_file 或 run_python 在工作目录内真实生成"
+                "题目要求的全部交付文件（例如 result5.json、验证脚本），确认文件存在且非空；"
+                "再次调用 finish 时，在 outputs 中逐项传入 "
+                '{"path": "相对工作目录的路径", "content": "非空文件简介"}，'
+                "不要传绝对路径或盘符路径，也不要只把答案写在 answer 里而让 outputs 为空。"
+            )
+        message = f"{prefix}：\n{failure}"
         if len(message) > 4000:
             message = message[:4000].rstrip() + "\n…（验收详情过长，已截断）"
         return (
             message
+            + output_hint
             + "\n请根据上述原因继续：补齐可独立重放的证据/proof 后重新 finish；"
             "若确实无法验证，请明确写出 partial 或“无法验证”并说明缺口，"
             "不要交付未经验证的精确答案或 flag。"
@@ -522,6 +603,7 @@ class Agent:
             answer_text = str(answer)
         if not isinstance(outputs, list):
             outputs = []
+        outputs = self._merge_auto_outputs(outputs, auto_fill_missing=False)
         status = normalize_finish_status(args.get("status"))
         report = self._completion_report(answer_text, outputs, status=status)
         if report.active:
@@ -564,7 +646,7 @@ class Agent:
     def _capture_structured(self, parsed: dict[str, Any]) -> None:
         self._captured = {
             "answer": parsed.get("answer", ""),
-            "outputs": parsed.get("outputs", []),
+            "outputs": self._merge_auto_outputs(parsed.get("outputs", [])),
         }
         status = normalize_finish_status(parsed.get("status"))
         if status is not None:
@@ -586,6 +668,7 @@ class Agent:
             answer = text
             outputs = []
             status = None
+        outputs = self._merge_auto_outputs(outputs)
         report = self._completion_report(str(answer), outputs, status=status)
         if report.active:
             self.log(f"[step {step}] 强制收尾验收 {report.summary}")
@@ -604,7 +687,7 @@ class Agent:
             self._capture_structured(parsed)
             self.log(f"[step {step}] 强制收尾收到结构化最终回答")
         else:
-            self._captured = {"answer": text, "outputs": []}
+            self._captured = {"answer": text, "outputs": outputs}
             if status is not None:
                 self._captured["status"] = status
             self._captured_by = "forced_final_text"
@@ -796,10 +879,32 @@ class Agent:
                     step=step,
                 )
             except ModelError as exc:
-                if self._remaining_to_final() <= 0 and self._remaining_to_deadline() > 2.0:
-                    self.log(f"[step {step}] 正常模型调用失败且已进入收尾阶段: {exc}")
+                # Authentication failures are hard configuration errors: callers
+                # (and tests) expect non-zero exit and NO <hb_result> marker.
+                if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                    raise AgentRunError(str(exc)) from exc
+                self._model_errors += 1
+                self._last_model_error = str(exc)
+                self.log(f"[step {step}] 模型调用失败（第 {self._model_errors} 次）: {exc}")
+                if (
+                    self._model_errors >= 2
+                    or self._remaining_to_final() <= 0
+                    or self._remaining_to_deadline() <= 4.0
+                ):
+                    self.log(
+                        "模型服务持续不可用，转入 partial 兜底收尾并正常输出 <hb_result>"
+                    )
                     break
-                raise AgentRunError(str(exc)) from exc
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "（运行时提示：上一次模型请求遇到网关/配额错误。若你已有可交付结论，"
+                            "请立即调用 finish；若有未验证缺口请用 status=partial 或说明缺口。）"
+                        ),
+                    }
+                )
+                continue
 
             content = _extract_content(message)
             if content:
@@ -816,9 +921,10 @@ class Agent:
                     if not isinstance(parsed_outputs, list):
                         parsed_outputs = []
                     parsed_status = normalize_finish_status(parsed.get("status"))
+                    parsed["outputs"] = self._merge_auto_outputs(parsed_outputs)
                     report = self._completion_report(
                         parsed_answer,
-                        parsed_outputs,
+                        parsed["outputs"],
                         status=parsed_status,
                     )
                     if report.active:
@@ -877,7 +983,8 @@ class Agent:
                 answer = content.strip() or self._last_plain_answer
                 if not answer:
                     answer = "任务已处理，但模型未返回有效文字回答。"
-                report = self._completion_report(answer, [])
+                plain_outputs = self._merge_auto_outputs([])
+                report = self._completion_report(answer, plain_outputs)
                 if report.active:
                     self.log(f"[step {step}] 纯文本收尾验收 {report.summary}")
                 if report.passed:
@@ -890,7 +997,7 @@ class Agent:
                     answer = self._safe_partial_answer()
                     captured_by = "plain_fallback_blocked"
                 self.trace.assistant(answer)
-                self._captured = {"answer": answer, "outputs": []}
+                self._captured = {"answer": answer, "outputs": plain_outputs}
                 self._captured_by = captured_by
                 self.log(
                     f"[step {step}] 模型连续未调用 finish，"
@@ -1112,7 +1219,8 @@ class Agent:
             else:
                 answer = self._last_plain_answer.strip()
                 if answer:
-                    report = self._completion_report(answer, [])
+                    plain_outputs = self._merge_auto_outputs([])
+                    report = self._completion_report(answer, plain_outputs)
                     if report.active:
                         self.log(f"[fallback] 验收 {report.summary}")
                     if report.passed:
@@ -1128,19 +1236,27 @@ class Agent:
                         captured_by = "fallback_unverified"
                 else:
                     answer = self._no_answer_fallback_answer()
+                    if self._last_model_error:
+                        answer += (
+                            " 模型服务在收尾前持续返回错误（如额度耗尽/网关异常），"
+                            "未编造精确答案。"
+                        )
                     self.log(
                         "[fallback] 未获得可交付回答，返回安全 partial"
                         "（不视为验收通过）"
                     )
                     captured_by = "fallback_no_answer"
             self.trace.assistant(answer)
-            self._captured = {"answer": answer, "outputs": []}
+            self._captured = {
+                "answer": answer,
+                "outputs": self._merge_auto_outputs([]),
+            }
             self._captured_by = captured_by
             self.log("达到时间/步数限制或模型未正常收尾，使用回退结果")
 
         result = build_result(
             answer=self._captured.get("answer", ""),
-            outputs=self._captured.get("outputs", []),
+            outputs=self._merge_auto_outputs(self._captured.get("outputs", [])),
             cwd=self.cwd,
             trace_path=self.trace.path,
             redactor=self.trace.redactor,

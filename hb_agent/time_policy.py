@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import math
 import os
 import re
 from dataclasses import dataclass, replace
@@ -72,12 +75,57 @@ MIN_FINAL_RESERVE = 2.0
 LOCAL_COMPUTE_DEFAULT_TIMEOUT = 15
 
 
+def has_high_entropy_ciphertext(text: str) -> bool:
+    """Detect long high-entropy Base64/hex blocks typical of binary ciphertext.
+
+    Uses Shannon entropy > 6.8 bits/byte on decoded bytes. Natural Chinese UTF-8
+    text encoded as Base64 typically sits around 5.5-6.2 bits/byte, so a 5.5
+    threshold would misclassify ordinary Chinese text; encrypted binary blocks
+    sit around 7.8+.
+    """
+    if not text or len(text) < 120:
+        return False
+    tokens = re.findall(r"[A-Za-z0-9+/]{120,}={0,2}", text)
+    tokens.extend(re.findall(r"\b(?:[0-9a-fA-F]{2}){60,}\b", text))
+    for token in tokens[:6]:
+        raw: bytes | None = None
+        if re.fullmatch(r"(?:[0-9a-fA-F]{2}){60,}", token):
+            try:
+                raw = bytes.fromhex(token)
+            except ValueError:
+                raw = None
+        else:
+            try:
+                raw = base64.b64decode(token, validate=True)
+            except (binascii.Error, ValueError):
+                try:
+                    padded = token + "=" * (-len(token) % 4)
+                    raw = base64.urlsafe_b64decode(padded)
+                except (binascii.Error, ValueError):
+                    raw = None
+        if not raw or len(raw) < 64:
+            continue
+        counts: dict[int, int] = {}
+        for byte in raw:
+            counts[byte] = counts.get(byte, 0) + 1
+        total = len(raw)
+        entropy = -sum(
+            (count / total) * math.log2(count / total)
+            for count in counts.values()
+        )
+        if entropy > 6.8:
+            return True
+    return False
+
+
 def detect_task_kind(prompt: str) -> str:
     """Best-effort task-family hint used only for time-budget selection."""
     text = prompt.casefold()
     if any(term in text for term in _CRYPTO_TERMS):
         return "cryptanalysis"
     if any(pattern.search(text) for pattern in _CRYPTO_PATTERNS):
+        return "cryptanalysis"
+    if has_high_entropy_ciphertext(prompt):
         return "cryptanalysis"
     return "generic"
 

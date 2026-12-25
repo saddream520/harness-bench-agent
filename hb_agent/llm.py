@@ -176,13 +176,18 @@ class LLMClient:
                         "model_limit" in lower
                         or "模型调用上限" in body
                         or "当前题目" in body
+                        or "free-models-per-day" in lower
+                        or "quota_exhausted" in lower
+                        or "insufficient_quota" in lower
+                        or "daily quota" in lower
+                        or "daily limit" in lower
                     )
                 ):
-                    # A per-question quota is not a transient rate limit.
+                    # A per-question or per-day quota is not a transient rate limit.
                     raise ModelError(
                         self.redactor.text(
                             f"模型请求失败: HTTP {response.status_code}: {body}"
-                            "（当前题目模型调用额度已用完，请重新开始该题）"
+                            "（题目或模型当日调用额度已用完，属于配额限制而非瞬时限流）"
                         )
                     )
                 if (

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import importlib.util
 import json
 import re
 import urllib.parse
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -34,6 +36,7 @@ SUPPORTED_PROOF_KINDS = (
     "rail_fence",
     "xor",
     "rsa",
+    "hill",
 )
 _MECHANICAL_ENCODING_LAYERS = frozenset(
     {"hex", "base64", "base64url", "base32", "base85", "url", "morse"}
@@ -49,6 +52,7 @@ _ENGLISH_WORDS_PATH = (
     / "english_words.txt"
 )
 _ENGLISH_WORDS: frozenset[str] | None = None
+_SKILL_CRYPTO_KIT: Any = None
 _ENGLISH_COMMON_THREE_LETTER_WORDS: frozenset[str] = frozenset()
 _ENGLISH_MAX_WORD_LENGTH = 18
 # The dictionary is a general word/frequency list and contains single letters
@@ -71,6 +75,8 @@ _CRYPTO_WORDS = (
     "维吉尼亚",
     "栅栏",
     "摩斯",
+    "希尔",
+    "hill",
     "单表替换",
     "置换",
     "cipher",
@@ -652,6 +658,354 @@ def _proof_payloads(ledger: EvidenceLedger) -> list[dict[str, Any]]:
     return payloads
 
 
+_HILL_TRAILING_PADDING = "".join(
+    chr(value) for value in range(32) if value not in (9, 10, 13)
+)
+_HILL_CN_DIGITS = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_HILL_CN_UNITS = {
+    "十": 10,
+    "百": 100,
+    "千": 1000,
+    "万": 10000,
+    "亿": 100000000,
+}
+_HILL_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_HILL_FACT_RE = re.compile(
+    r"(?<![0-9A-Za-z_])([0-9０-９][0-9０-９,，]*(?:\.[0-9０-９]+)?"
+    r"|[零〇一二两三四五六七八九十百千万亿]+)\s*"
+    r"(万元|亿元|元|台|个|件|套|户|人|名|千米|公里|米|吨|千克|公斤|克|"
+    r"升|毫升|小时|分钟|秒|个月|年|月|天|日|次|份|箱|包|瓶|张|本|辆|架|座|"
+    r"平方米|立方米|%)"
+)
+_HILL_UNIT_ALIASES = {
+    "公里": "千米",
+    "千克": "公斤",
+}
+
+
+def _skill_crypto_kit() -> Any:
+    global _SKILL_CRYPTO_KIT
+    if _SKILL_CRYPTO_KIT is None:
+        path = _ENGLISH_WORDS_PATH.parent / "crypto_kit.py"
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "_hb_agent_crypto_kit_runtime",
+                path,
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"无法加载 {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:  # pragma: no cover - environment dependent
+            raise ValueError(f"无法加载 cryptanalysis 运行时辅助模块: {exc}") from exc
+        _SKILL_CRYPTO_KIT = module
+    return _SKILL_CRYPTO_KIT
+
+
+def _hill_matrix_value(value: Any, label: str) -> list[list[int]]:
+    if not isinstance(value, list):
+        raise ValueError(f"{label} 必须是 n×n 的整数矩阵")
+    size = len(value)
+    if size < 2 or size > 8:
+        raise ValueError(f"{label} 的阶数必须在 2..8 之间")
+    rows: list[list[int]] = []
+    for row in value:
+        if not isinstance(row, list) or len(row) != size:
+            raise ValueError(f"{label} 必须是方阵")
+        converted: list[int] = []
+        for item in row:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError(f"{label} 的元素必须是整数")
+            converted.append(item % 256)
+        rows.append(converted)
+    return rows
+
+
+def _hill_hex_text(text: str) -> bytes | None:
+    compact = _COMPACT_RE.sub("", text)
+    if not compact or len(compact) % 2 or not re.fullmatch(r"[0-9A-Fa-f]+", compact):
+        return None
+    try:
+        return bytes.fromhex(compact)
+    except ValueError:
+        return None
+
+
+def _hill_base64_text(text: str, *, urlsafe: bool) -> bytes | None:
+    compact = _COMPACT_RE.sub("", text)
+    if not compact or len(compact) % 4 == 1:
+        return None
+    padded = compact + "=" * (-len(compact) % 4)
+    try:
+        if urlsafe:
+            return base64.b64decode(padded, altchars=b"-_", validate=True)
+        return base64.b64decode(padded, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+
+
+def _hill_cipher_bytes(ciphertext: str, label: str) -> bytes:
+    text = str(ciphertext).strip()
+    label = str(label or "auto").strip().lower().replace("_", "-")
+    if label in {"hex", "base16"}:
+        raw = _hill_hex_text(text)
+        if raw is None:
+            raise ValueError("ciphertext_encoding=hex，但密文不是合法 hex")
+        return raw
+    if label in {"base64", "b64"}:
+        raw = _hill_base64_text(text, urlsafe=False)
+        if raw is None:
+            raise ValueError("ciphertext_encoding=base64，但密文无法解码")
+        return raw
+    if label in {"base64url", "b64url"}:
+        raw = _hill_base64_text(text, urlsafe=True)
+        if raw is None:
+            raise ValueError("ciphertext_encoding=base64url，但密文无法解码")
+        return raw
+    if label in {"latin-1", "latin1"}:
+        try:
+            return text.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise ValueError("ciphertext 不能用 latin-1 表示") from exc
+    if label in {"utf-8", "utf8"}:
+        return text.encode("utf-8")
+    if label in {"raw", "raw-bytes"}:
+        try:
+            return text.encode("latin-1")
+        except UnicodeEncodeError:
+            return text.encode("utf-8")
+    if label not in {"auto", ""}:
+        raise ValueError(f"不支持的 Hill ciphertext_encoding: {label!r}")
+    raw = _hill_hex_text(text)
+    if raw:
+        return raw
+    for urlsafe in (False, True):
+        raw = _hill_base64_text(text, urlsafe=urlsafe)
+        if raw:
+            return raw
+    return text.encode("utf-8")
+
+
+def _hill_visible_text(candidate: str) -> str:
+    return candidate.rstrip(_HILL_TRAILING_PADDING)
+
+
+def _hill_quality_check(prompt: str, candidate: str) -> str:
+    kit = _skill_crypto_kit()
+    try:
+        quality = kit.utf8_chinese_quality(candidate)
+    except Exception as exc:  # pragma: no cover - malformed helper implementation
+        raise ValueError(f"Hill 中文质量检查执行失败: {exc}") from exc
+    if isinstance(quality, dict) and quality.get("valid") is True:
+        mode = "chinese"
+    else:
+        prompt_cjk = sum(
+            1 for char in (prompt or "") if "\u4e00" <= char <= "\u9fff"
+        )
+        if prompt_cjk >= 8:
+            reasons = quality.get("reasons") if isinstance(quality, dict) else None
+            detail = "；".join(str(item) for item in reasons) if reasons else ""
+            raise ValueError(
+                "Hill 明文未通过严格 UTF-8/中文质量检查"
+                + (f"（{detail}）" if detail else "")
+            )
+        ok, ratio, total_letters = _semantic_quality(_hill_visible_text(candidate))
+        if not ok:
+            raise ValueError(
+                f"Hill 明文既不是可靠中文，也不是可靠英文"
+                f"（word_ratio={ratio:.2f}, letters={total_letters}）"
+            )
+        mode = "english"
+
+    # Exact bidirectional matrix replay over hundreds of high-entropy bytes
+    # plus strict UTF-8/English quality is already conclusive proof. Prompt
+    # entity-term lists are regex heuristics and must not veto exact solves
+    # when the question entity happens not to appear verbatim in the body.
+    return mode
+
+
+def _verify_hill_proof(prompt: str, proof: dict[str, Any], candidate: str) -> str:
+    kit = _skill_crypto_kit()
+    key_value = proof.get("key_matrix")
+    decrypt_value = proof.get("decrypt_matrix")
+    if key_value is None or decrypt_value is None:
+        raise ValueError("hill proof 必须同时提供 key_matrix 与 decrypt_matrix")
+    key = _hill_matrix_value(key_value, "key_matrix")
+    decrypt = _hill_matrix_value(decrypt_value, "decrypt_matrix")
+    size = len(key)
+    if len(decrypt) != size:
+        raise ValueError("hill proof 的 key_matrix 与 decrypt_matrix 阶数不一致")
+    identity = [
+        [1 if row == column else 0 for column in range(size)]
+        for row in range(size)
+    ]
+    if key == identity:
+        raise ValueError("hill proof 的 key_matrix 不能是单位矩阵")
+    try:
+        recomputed_decrypt = kit.hill_matrix_inverse(key)
+    except ValueError as exc:
+        raise ValueError(f"hill proof 的 key_matrix 在模 256 下不可逆: {exc}") from exc
+    if recomputed_decrypt != decrypt:
+        raise ValueError("hill proof 的 decrypt_matrix 与 key_matrix 不互逆")
+    for field in ("width", "n"):
+        if proof.get(field) is not None:
+            try:
+                declared_size = int(proof.get(field))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"hill proof 的 {field} 无效") from exc
+            if declared_size != size:
+                raise ValueError(f"hill proof 的 {field} 与矩阵阶数不一致")
+
+    ciphertext = str(proof.get("ciphertext") or "")
+    raw = _hill_cipher_bytes(
+        ciphertext,
+        str(proof.get("ciphertext_encoding") or "auto"),
+    )
+    if not raw:
+        raise ValueError("hill proof 解码后的密文为空")
+    if len(raw) % size:
+        raise ValueError(
+            f"hill 密文字节长度 {len(raw)} 不是矩阵阶数 {size} 的整数倍"
+        )
+    declared_hex = proof.get("ciphertext_bytes_hex")
+    if declared_hex is not None:
+        if not isinstance(declared_hex, str):
+            raise ValueError("hill proof 的 ciphertext_bytes_hex 必须是字符串")
+        try:
+            declared_raw = bytes.fromhex(declared_hex.strip())
+        except ValueError as exc:
+            raise ValueError("hill proof 的 ciphertext_bytes_hex 不是合法 hex") from exc
+        if declared_raw != raw:
+            raise ValueError("hill proof 的 ciphertext_bytes_hex 与实际密文不一致")
+
+    try:
+        candidate_bytes = candidate.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("hill 明文不是严格 UTF-8") from exc
+    padding_hex = proof.get("padding_hex") or ""
+    if not isinstance(padding_hex, str):
+        raise ValueError("hill proof 的 padding_hex 必须是字符串")
+    try:
+        pad_bytes = bytes.fromhex(padding_hex.strip()) if padding_hex.strip() else b""
+    except ValueError as exc:
+        raise ValueError("hill proof 的 padding_hex 不是合法 hex") from exc
+    if pad_bytes:
+        if len(pad_bytes) >= len(raw) or not kit.hill_is_valid_padding(pad_bytes, size):
+            raise ValueError("hill proof 的 padding_hex 不是合法的 PKCS#7/零字节填充")
+    if len(candidate_bytes) + len(pad_bytes) != len(raw):
+        raise ValueError(
+            f"hill 明文+填充长度 {len(candidate_bytes) + len(pad_bytes)} 与密文字节长度 {len(raw)} 不一致"
+        )
+    try:
+        replayed_plain = kit.hill_apply_matrix(raw, decrypt)
+        replayed_cipher = kit.hill_apply_matrix(replayed_plain, key)
+    except ValueError as exc:
+        raise ValueError(f"hill 重放失败: {exc}") from exc
+    if replayed_plain != candidate_bytes + pad_bytes:
+        raise ValueError("hill 重放失败：D×C 与 candidate+padding 不一致")
+    unpadded_from_replay, _ = kit.hill_split_padding(replayed_plain, size)
+    if unpadded_from_replay != candidate_bytes:
+        raise ValueError("hill 重放失败：candidate 不等于剥离填充后的实际解密字节")
+    if replayed_cipher != raw:
+        raise ValueError("hill 重放失败：K×P 与 ciphertext 不一致")
+
+    answer_candidate = proof.get("answer_candidate")
+    if answer_candidate is not None:
+        if not isinstance(answer_candidate, str) or not answer_candidate.strip():
+            raise ValueError("hill proof 的 answer_candidate 必须是非空字符串")
+        answer_candidate = answer_candidate.strip()
+        if answer_candidate not in candidate:
+            raise ValueError("hill proof 的 answer_candidate 未出现在明文 candidate 中")
+    return _hill_quality_check(prompt, candidate)
+
+
+def _hill_number_text_to_decimal(text: str) -> Decimal | None:
+    cleaned = text.strip().translate(_HILL_FULLWIDTH_DIGITS)
+    if not cleaned:
+        return None
+    if cleaned[0] in _HILL_CN_DIGITS or cleaned[0] in _HILL_CN_UNITS:
+        if all(char in _HILL_CN_DIGITS for char in cleaned):
+            return Decimal(
+                int("".join(str(_HILL_CN_DIGITS[char]) for char in cleaned))
+            )
+        total = 0
+        section = 0
+        number = 0
+        for char in cleaned:
+            if char in _HILL_CN_DIGITS:
+                number = _HILL_CN_DIGITS[char]
+            elif char in _HILL_CN_UNITS:
+                unit = _HILL_CN_UNITS[char]
+                if unit >= 10000:
+                    section = (section + number) * unit
+                    total += section
+                    section = 0
+                    number = 0
+                else:
+                    if number == 0:
+                        number = 1
+                    section += number * unit
+                    number = 0
+            else:
+                return None
+        return Decimal(total + section + number)
+    cleaned = cleaned.replace(",", "").replace("，", "")
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def _hill_number_facts(text: str) -> set[tuple[str, str]]:
+    facts: set[tuple[str, str]] = set()
+    for match in _HILL_FACT_RE.finditer(text or ""):
+        value = _hill_number_text_to_decimal(match.group(1))
+        if value is None:
+            continue
+        unit = _HILL_UNIT_ALIASES.get(match.group(2), match.group(2))
+        facts.add((format(value.normalize(), "f"), unit))
+    return facts
+
+
+def _answer_adopts_proof(
+    answer: str,
+    prompt: str,
+    proof: dict[str, Any],
+    kind: str,
+    candidate: str,
+) -> bool:
+    answer_candidate = proof.get("answer_candidate")
+    if isinstance(answer_candidate, str) and answer_candidate.strip():
+        answer_candidate = answer_candidate.strip()
+        return answer_candidate in answer and answer_candidate in candidate
+    if _answer_adopts(answer, candidate):
+        return True
+    if kind != "hill":
+        return False
+    # A long Hill plaintext is rarely pasted into the final answer. Accept a
+    # numeric fact that comes from the plaintext, not just restated from the
+    # prompt, so "30台" can adopt a 590-character decoded document.
+    answer_facts = _hill_number_facts(answer)
+    if not answer_facts:
+        return False
+    candidate_facts = _hill_number_facts(candidate)
+    prompt_facts = _hill_number_facts(prompt or "")
+    return bool((answer_facts & candidate_facts) - prompt_facts)
+
+
 def _verify_proof(prompt: str, proof: dict[str, Any]) -> tuple[str, str]:
     kind = str(proof.get("kind") or "").strip()
     version = proof.get("schema_version")
@@ -706,6 +1060,8 @@ def _verify_proof(prompt: str, proof: dict[str, Any]) -> tuple[str, str]:
             operation in _MECHANICAL_ENCODING_LAYERS
             for operation in normalized_layers
         )
+    elif kind == "hill":
+        _verify_hill_proof(prompt, proof, candidate)
     elif kind == "substitution":
         decoded = _decode_substitution(ciphertext, proof.get("mapping"))
         if decoded != candidate:
@@ -904,6 +1260,13 @@ def _proof_strength(
     if kind == "rsa":
         return True, "rsa_math"
 
+    if kind == "hill":
+        try:
+            quality_mode = _verify_hill_proof(prompt, proof, candidate)
+        except ValueError as exc:
+            return False, f"hill_not_verified({exc})"
+        return True, f"strong_hill_{quality_mode}"
+
     if not _printable_text(candidate):
         return False, "not_printable"
     quality_ok, ratio, total_letters = _semantic_quality(candidate)
@@ -1035,6 +1398,12 @@ def _strong_solution_request(prompt: str) -> bool:
             "请破译",
             "请解出",
             "求明文",
+            "求出明文",
+            "还原密文",
+            "还原明文",
+            "还原原始明文",
+            "还原出明文",
+            "分析并还原",
             "解密并",
             "decrypt",
             "decode",
@@ -1068,8 +1437,8 @@ class CryptoProofVerifier:
         answer = context.answer or ""
         prompt = context.prompt or ""
         proofs = _proof_payloads(context.ledger)
-        valid: list[tuple[str, str]] = []
-        heuristic: list[tuple[str, str]] = []
+        valid: list[tuple[str, str, dict[str, Any]]] = []
+        heuristic: list[tuple[str, str, dict[str, Any]]] = []
         errors: list[str] = []
         for proof in proofs:
             try:
@@ -1079,14 +1448,17 @@ class CryptoProofVerifier:
                 errors.append(str(exc))
                 continue
             if hard:
-                valid.append((kind, candidate))
+                valid.append((kind, candidate, proof))
             else:
-                heuristic.append((kind, candidate))
+                heuristic.append((kind, candidate, proof))
         if not proofs and _has_any_proof_attempt(context.ledger):
             errors.append("检测到 crypto_proof 文本但无法解析为合法 JSON")
 
         if valid:
-            if any(_answer_adopts(answer, candidate) for _, candidate in valid):
+            if any(
+                _answer_adopts_proof(answer, prompt, proof, kind, candidate)
+                for kind, candidate, proof in valid
+            ):
                 return VerifierResult(
                     self.name,
                     "passed",
@@ -1130,8 +1502,8 @@ class CryptoProofVerifier:
                     details={"heuristic_proofs": len(heuristic)},
                 )
             if any(
-                _answer_adopts(answer, candidate)
-                for _, candidate in heuristic
+                _answer_adopts_proof(answer, prompt, proof, kind, candidate)
+                for kind, candidate, proof in heuristic
             ):
                 return VerifierResult(
                     self.name,

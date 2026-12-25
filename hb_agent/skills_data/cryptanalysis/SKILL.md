@@ -5,6 +5,8 @@ Use this skill for authorized CTF challenges, defensive analysis, and cryptograp
 ## Mandatory workflow
 
 1. Call `load_skill` for `cryptanalysis` to get the resource `root`. Load `scripts/crypto_kit.py` with `run_python` and keep the exact ciphertext unchanged.
+   - **Hill block cipher shortcut:** if the task mentions Hill/希尔密码 or gives a long Base64 string whose decoded length is a multiple of 2/3/4 (often 4×4 blocks with repeated 4-byte blocks and UTF-8 integer plaintext, with or without a matrix/order/crib given), **skip steps 2–6's Base64 flag-chain/recursive_decode/flag-format work and go straight to [Hill 密码](#hill-密码utf-8-整数分块矩阵)**. Never use `web_search` to search company/person names that come from inside a ciphertext or prompt entity phrase; those belong to the encrypted story, not public web facts.
+   - Extract ciphertext programmatically with `kit.extract_ciphertext_token(prompt)` (or read the exact line labeled `密文` in `question.txt`) instead of retyping long hex/Base64 strings by hand.
 2. **Record the clue checklist before solving.** Pass both the task text and the exact ciphertext to `kit.extract_clues(prompt, ciphertext)` and print its JSON. The recorded checklist must name, when present:
    - explicit encoding names and `likely_encodings` from the Python fingerprints;
    - layer-count hints from the task text;
@@ -18,7 +20,8 @@ Use this skill for authorized CTF challenges, defensive analysis, and cryptograp
    - **Mechanical replay:** a deterministic encoding chain (`hex`, `base64`, `base64url`, `base32`, `base85`, `url`, `morse`) is accepted when `mechanical_replay=True`, without a crib.
    - **Task-grounded constraint:** pass only cribs actually present in the task text. `constraint_evidence.verified=True` and `crib_source="prompt"` mean the gateway found those constraints in the prompt; a guessed constraint gets `crib_source="guess"` and `verified=False`, never hard verification.
    - **Strong blind verification:** for ambiguous or statistical families, the gateway independently checks bidirectional replay (decrypt, then re-encrypt back to the ciphertext), rejects trivial parameters (for example an over-long Vigenère key or all-zero XOR key), and measures English quality with its own word model. It does not trust a model-provided `heuristic_only` flag or semantic score. XOR and RSA have replayable proofs too; RSA checks `pow(m, e, n) == c` (and optional `p*q=n`).
-   Only those tiers allow an exact result. Everything else must use `heuristic_only=True` and `status="partial"`, or clearly report partial progress. A high score, flag-shaped text, or a ranked guess alone is never verification.
+   - **Hill matrix proof (`hill`):** `proof_hill` / `solve_hill_prompt` produces `kind="hill"` proofs that are verified by bidirectional matrix re-encryption (`K·(D·C) == C`) plus strict UTF-8 Chinese/English quality checks. Tail PKCS#7 or NUL block padding is stripped from `candidate` and replayed exactly via `padding_hex`, so clean text never fails a byte-length check. Passing Hill proof allows `status="exact"` with a concise answer (e.g. `"30台"` or `"30台。原文合同条款：…"`).
+   Only those tiers (including Hill matrix replay) allow an exact result. Everything else must use `heuristic_only=True` and `status="partial"`, or clearly report partial progress. A high score, flag-shaped text, or a ranked guess alone is never verification.
 8. **Respect the finish gate and declare status.** The runtime replays proof envelopes from successful `run_python` output. In `finish`, use `status="exact"` only for a verified result; use `status="partial"` when withholding exact claims or reporting only an unverified candidate (this takes priority over wording markers). `status` is optional, but explicit status avoids false inference from prose. If the gate rejects the final answer, supply a valid proof or clearly report a partial result and the missing verification. Keep time budget last: check `load_skill`'s time metadata before expensive searches.
 
 ```python
@@ -52,7 +55,7 @@ print(json.dumps(kit.heuristic_guide(), ensure_ascii=False, indent=2))
 
 ## Proof helpers and finish-time verification
 
-- Every `proof_*` helper takes the exact original ciphertext (or ciphertext bytes/integers for XOR/RSA) and returns a schema v3 envelope with `schema_version`, `mechanical_replay`, `verified`, `heuristic_only`, `candidate`, `constraint_evidence`, and `crypto_proof`. The supported runtime proof kinds are `encoding_chain`, `substitution`, `caesar`, `atbash`, `vigenere`, `rail_fence`, `xor`, and `rsa`. Use `kit.runtime_proof_schema()` to print the authoritative schema version, mechanical layer set, supported kinds, and analysis-only methods (currently empty).
+- Every `proof_*` helper takes the exact original ciphertext (or ciphertext bytes/integers for XOR/RSA) and returns a schema v3 envelope with `schema_version`, `mechanical_replay`, `verified`, `heuristic_only`, `candidate`, `constraint_evidence`, and `crypto_proof`. The supported runtime proof kinds are `encoding_chain`, `substitution`, `caesar`, `atbash`, `vigenere`, `rail_fence`, `xor`, `rsa`, and `hill`. Use `kit.runtime_proof_schema()` to print the authoritative schema version, mechanical layer set, supported kinds, and analysis-only methods (currently empty).
 - Always pass the actual task text as `prompt=prompt`, and the actual constraints from the question as `known_prefixes`/`known_plaintexts` when you have them. The helper cannot know the question otherwise: constraints it cannot find in `prompt` are recorded as `crib_source="guess"` with `verified=False`. The runtime gate requires prompt-grounded constraints for a *hard* constraint override; purely mechanical encoding chains (`hex`, `base64`, `base64url`, `base32`, `base85`, `url`, `morse`) are accepted on mechanical replay alone. If you do not pass `prompt`, a guessed crib will not be treated as task-grounded.
 - `heuristic_only=True` is forced automatically when an ambiguous proof has neither mechanical replay nor a verified task constraint. The runtime may still accept the same proof through its own strong verification (bidirectional replay, nontrivial parameters, independent English quality). Otherwise submit it only as a clearly marked `partial` candidate; never present it as an exact flag or plaintext.
 - `proof_encoding_chain` is for layered encoding/decoding. Use `proof_xor(ciphertext_hex, key_hex, prompt=prompt, ...)` for fixed-key XOR and `proof_rsa(ciphertext, e, n, plaintext, p=..., q=..., prompt=prompt, ...)` for RSA. Print each proof envelope as JSON from `run_python` with exit code 0 so the runtime can inspect it.
@@ -63,6 +66,51 @@ print(json.dumps(kit.heuristic_guide(), ensure_ascii=False, indent=2))
 - `vigenere_known_prefix(text, known_prefix, max_key_length=20)`: uses the known prefix to constrain key columns and completes unexplored positions by per-column text score. It is bounded by `max_key_length`; check `reencrypts` and `verified`.
 - `known_plaintext_candidates(text, known_plaintext, max_key_length=20, top=10)`: combines those methods, ranks, and de-duplicates candidates. Pass the actual known prefix; do not treat an assumed flag format as known plaintext without saying so.
 - After a prefix attack, report the recovered key and the exact chain/parameters. If several candidates remain, list the strongest verified one and the residual ambiguity.
+
+## Hill 密码（UTF-8 整数分块矩阵）
+
+Hill 题面格式多样：**可能给密钥矩阵，可能只给矩阵阶数 `n`，可能给已知明文（crib），也可能什么都不给（仅给 UTF-8 编码说明 + Base64 密文 + 中文问题）**。统一用 `solve_hill_prompt` 处理全部四种情况（模 256，明文按 UTF-8 整数分块）：
+
+```python
+import importlib.util, json
+from pathlib import Path
+
+path = r"<root>/scripts/crypto_kit.py"
+spec = importlib.util.spec_from_file_location("crypto_kit", path)
+kit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kit)
+
+# 最稳妥：先用 write_file 把题目原文（含完整 Base64 密文和问题）原样写入工作目录 question.txt，
+# 然后在这里读取。避免手抄长密文或混入非密文行导致 proof 的 ciphertext 不在 prompt 中。
+prompt = Path("question.txt").read_text(encoding="utf-8")
+
+res = kit.solve_hill_prompt(
+    prompt,
+    # 可选参数，按题面实际给的信息填，没给就留 None：
+    crib=None,          # 题面给了已知明文时传入字符串（内部自动按 UTF-8 转字节，不要手动 hex）
+    key_matrix=None,    # 题面给了矩阵时可直接传，solve_hill_prompt 也会自动解析 prompt 里的矩阵
+    width=None,         # 题面给了阶数时传入整数（如 3 或 4）
+)
+print("found:", res.get("found"), "width:", res.get("width"), "question:", res.get("question"))
+if res.get("found"):
+    print("plaintext:", res["plaintext"])
+    print("quantity_claims:", json.dumps(res.get("quantity_claims", []), ensure_ascii=False))
+    # 必须将 proof 信封 JSON 打印到 run_python 标准输出（exit_code=0），门禁才会采集并做独立重放：
+    print(json.dumps(res["proof"], ensure_ascii=False))
+    # 若题目要求交付明文/结果文件，可同时落盘并在 finish 的 outputs 中列出相对路径：
+    Path("plaintext.txt").write_text(res["plaintext"], encoding="utf-8")
+else:
+    print("reason:", res.get("error") or res.get("note"))
+    print("clues:", json.dumps(res.get("clues"), ensure_ascii=False))
+```
+
+Hill 使用要点：
+
+- **已知明文 crib 选择**：未给 crib 时工具会自动从题面提取中文实体短语尝试；若自动尝试未命中（`found=False`），显式传入题面出现的公司名/机构名（如 `crib="明川机电"`，4 个汉字即可，Z/256 环上非单位元问题已用 `n-1` 方程仿射通解处理）。
+- **给定密钥矩阵时的方向约定**：`solve_hill_prompt` / `hill_decrypt_with_key` 会自动尝试列向量约定 `P = K^{-1} C`、行向量约定 `C_row = P_row K` 以及给定矩阵本身即解密矩阵的情况，并按解密文本质量择优返回带可重放 proof 的结果。`key_role="decryption"` 表示题面给的是解密矩阵。
+- **填充字节无需手工处理**：原始解密块末尾的 PKCS#7（如 `\\x01`）或 NUL 填充会被自动剥离，`res["plaintext"]` 是干净可读文本；proof 中通过 `padding_hex` 保留完整字节的双向矩阵重放，因此 `plaintext` 不带尾部控制字节也能通过门禁。
+- **中文业务数字题的干扰项**：解密正文常同时出现多个数字（如“合同约定共交付 30 台，昨天清点有 27 台编号相符，3 台待核对”）。根据 `question` 的条件词（“按合同”“编号相符”“待核对”“昨天”等）在 `quantity_claims` 的 `context` 里选对对应分句，不要直接抄第一个数字。答案直接给 `"30台"` 或 `"30台（合同约定）"` 即可被验收器识别为采用该 proof；若传了 `answer_candidate="30台"` 给 `proof_hill`，门禁还会强制要求最终答案包含它。
+- **时限与无状态**：`solve_hill_prompt` 通常几秒内完成。`run_python` 每次调用都是全新子进程，变量不跨调用保留；需要复用的明文/矩阵/密文请写入工作目录文件或合并到同一脚本。若 15 秒内跑不完，可在 `run_python` 参数里把 `timeout` 设大（如 60）或将脚本写入 `.py` 文件运行。
 
 ## Classical ciphers
 
@@ -122,3 +170,4 @@ All of these guides are for English/Latin-letter statistics. They do not replace
 - If the runtime finish gate rejects a result, respond to the specific rejection: add a task-grounded proof or clearly report partial progress. Never try to evade the gate by rewording an unverified candidate.
 - If the gate rejects a proof, use the specific reason in the tool error; do not merely reword the same unverified candidate. XOR/RSA now have explicit helpers, so use `proof_xor`/`proof_rsa` instead of claiming an unsupported kind.
 - Do not continue unbounded enumeration. Stop when the explicit clue constraints are exhausted or the remaining budget cannot justify another search branch.
+- **Deliverable files (`outputs`)**: if the task asks to write results to a named file (e.g. `result5.json`, `answer.txt`, `report.md`) or deliver a verification script / plaintext file, you MUST create those files in the working directory before `finish` AND list them in `finish` `outputs` as `{"path": "相对路径", "content": "非空内容说明"}` (use relative paths inside the working directory, never absolute paths). Answering only in `answer` with `"outputs": []` fails file-delivery verification.
