@@ -119,6 +119,15 @@ print("import-ok")
             self.assertEqual(time_info["profile"], "general")
             self.assertEqual(time_info["budget_seconds"], 900.0)
             self.assertEqual(time_info["final_reserve_seconds"], 60.0)
+            self.assertEqual(
+                time_info["skill_extensions"],
+                {
+                    "cryptanalysis": {
+                        "budget_seconds": 570.0,
+                        "final_reserve_seconds": 45.0,
+                    }
+                },
+            )
             limits = time_info["tool_limits"]
             self.assertEqual(
                 limits["web_search_seconds"],
@@ -138,6 +147,20 @@ print("import-ok")
             )
             self.assertEqual(limits["local_compute_default_seconds"], 15)
             self.assertEqual(limits["local_compute_max"], "remaining_budget")
+
+            crypto_policy = TimePolicy.resolve(task_kind="cryptanalysis")
+            crypto_runtime = build_runtime(
+                Path(temp_dir),
+                time_policy=crypto_policy,
+            )
+            self.assertEqual(
+                crypto_runtime.manifest["time"]["budget_seconds"],
+                570.0,
+            )
+            self.assertEqual(
+                crypto_runtime.manifest["time"]["final_reserve_seconds"],
+                45.0,
+            )
 
     def test_runtime_injects_skill_metadata_and_loads_body_on_demand(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

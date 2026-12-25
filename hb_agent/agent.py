@@ -24,7 +24,7 @@ from .tools import (
     snapshot_files,
 )
 from .tool_registry import tool_names
-from .time_policy import TimePolicy
+from .time_policy import TimePolicy, detect_task_kind
 from .trace import TraceWriter
 from .verification import (
     CompletionGate,
@@ -149,6 +149,7 @@ class Agent:
         log: Callable[[str], None] | None = None,
         time_budget: float | None = None,
         final_reserve: float | None = None,
+        time_policy: TimePolicy | None = None,
         clock: Callable[[], float] | None = None,
         context_policy: ContextPolicy | None = None,
         system_prompt: str | None = None,
@@ -167,19 +168,12 @@ class Agent:
         self._clock = clock or time.monotonic
         self._started_at = self._clock()
         self.context = context_policy or ContextPolicy.from_env()
-        policy = TimePolicy.resolve(
+        policy = time_policy or TimePolicy.resolve(
             time_budget=time_budget,
             final_reserve=final_reserve,
+            task_kind=detect_task_kind(prompt),
         )
-        self.time_policy = policy
-        self.time_profile = policy.profile
-        self.time_budget = policy.time_budget
-        self.final_reserve = policy.final_reserve
-        self.deadline = self._started_at + self.time_budget
-        self.final_deadline = self.deadline - self.final_reserve
-        deadline_setter = getattr(self.toolbox, "set_deadline", None)
-        if callable(deadline_setter):
-            deadline_setter(self.final_deadline)
+        self._apply_time_policy(policy)
         initial_content = build_initial_content(
             initial_user_message(prompt),
             self.log,
@@ -229,6 +223,55 @@ class Agent:
 
     def _remaining_to_deadline(self) -> float:
         return self.deadline - self._clock()
+
+    def _apply_time_policy(self, policy: TimePolicy) -> None:
+        self.time_policy = policy
+        self.time_profile = policy.profile
+        self.time_budget = policy.time_budget
+        self.final_reserve = policy.final_reserve
+        self.deadline = self._started_at + self.time_budget
+        self.final_deadline = self.deadline - self.final_reserve
+        deadline_setter = getattr(self.toolbox, "set_deadline", None)
+        if callable(deadline_setter):
+            deadline_setter(self.final_deadline)
+
+    def _runtime_time_metadata(self) -> dict[str, Any]:
+        return {
+            "profile": self.time_profile,
+            "budget_seconds": self.time_budget,
+            "final_reserve_seconds": self.final_reserve,
+            "remaining_seconds": round(
+                max(0.0, self._remaining_to_deadline()),
+                1,
+            ),
+        }
+
+    def _after_load_skill(self, args: dict[str, Any], result: str) -> str:
+        """Extend a cryptanalysis budget once its skill is actually loaded."""
+        skill_name = args.get("name")
+        if isinstance(skill_name, str):
+            extended = self.time_policy.extended_for_skill(skill_name)
+            if extended is not None:
+                previous_budget = self.time_budget
+                previous_reserve = self.final_reserve
+                self._apply_time_policy(extended)
+                self.log(
+                    f"[time] 加载技能 {skill_name} 后调整时间预算："
+                    f"{previous_budget:g}s/{previous_reserve:g}s -> "
+                    f"{self.time_budget:g}s/{self.final_reserve:g}s"
+                )
+        try:
+            payload = json.loads(result)
+        except (TypeError, ValueError):
+            return result
+        if not isinstance(payload, dict):
+            return result
+        payload["runtime_time"] = self._runtime_time_metadata()
+        return json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
     def _remember_plain_answer(self, content: str) -> None:
         text = content.strip()
@@ -1002,6 +1045,8 @@ class Agent:
                             )
                             succeeded = False
                         elapsed = self._clock() - tool_started
+                        if succeeded and name == "load_skill":
+                            result = self._after_load_skill(args, result)
                         self.trace.tool(name, args, result)
                         self.log(
                             f"[step {step}] 工具 {name} 完成（{elapsed:.1f}s）"

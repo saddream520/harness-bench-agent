@@ -11,6 +11,7 @@ from .cli import CliError, USAGE, parse_cli
 from .llm import LLMClient
 from .redact import Redactor, secrets_from_proxy_env, secrets_from_url
 from .runtime import build_runtime
+from .time_policy import TimePolicy, detect_task_kind
 from .trace import TraceWriter, validate_trace_file
 
 
@@ -73,7 +74,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         trace = _make_trace(cwd, redactor)
         llm = LLMClient(args.baseurl, args.key, redactor)
-        runtime = build_runtime(cwd)
+        time_policy = TimePolicy.resolve(
+            task_kind=detect_task_kind(args.prompt),
+        )
+        runtime = build_runtime(cwd, time_policy=time_policy)
         log(
             "运行清单: "
             + json.dumps(
@@ -90,8 +94,7 @@ def main(argv: list[str] | None = None) -> int:
             system_prompt=runtime.system_prompt,
             tool_schemas=runtime.tool_schemas,
             log=log,
-            time_budget=runtime.time_policy.time_budget,
-            final_reserve=runtime.time_policy.final_reserve,
+            time_policy=runtime.time_policy,
             completion_gate=runtime.completion_gate,
         )
         result = agent.run()

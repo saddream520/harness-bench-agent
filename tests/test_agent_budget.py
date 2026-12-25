@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from hb_agent.agent import Agent
 from hb_agent.redact import Redactor
+from hb_agent.skills import LOAD_SKILL_SCHEMA
 from hb_agent.tool_registry import BASE_TOOL_SCHEMAS
 from hb_agent.trace import TraceWriter
 
@@ -37,6 +38,25 @@ class _FakeToolbox:
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
         self.calls.append((name, arguments))
+        return "工具执行成功"
+
+
+class _SkillToolbox(_FakeToolbox):
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return [*BASE_TOOL_SCHEMAS, LOAD_SKILL_SCHEMA]
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> str:
+        self.calls.append((name, arguments))
+        if name == "load_skill":
+            return json.dumps(
+                {
+                    "name": arguments.get("name"),
+                    "description": "test skill",
+                    "permissions_enforced": False,
+                    "body": "demo body",
+                },
+                ensure_ascii=False,
+            )
         return "工具执行成功"
 
 
@@ -349,6 +369,112 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertEqual(agent.final_reserve, 60.0)
         self.assertEqual(agent.deadline, 900.0)
         self.assertEqual(agent.final_deadline, 840.0)
+
+    def test_cryptanalysis_prompt_gets_extended_budget_at_startup(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            agent = Agent(
+                prompt="已知密文 KHOOR ZRUOG，请解密得到明文。",
+                llm=_FakeLLM(self.clock, []),  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=self.toolbox,  # type: ignore[arg-type]
+                max_steps=1,
+                clock=self.clock,
+            )
+        self.assertEqual(agent.time_profile, "benchmark")
+        self.assertEqual(agent.time_budget, 570.0)
+        self.assertEqual(agent.final_reserve, 45.0)
+        self.assertEqual(agent.deadline, 570.0)
+        self.assertEqual(agent.final_deadline, 525.0)
+        self.assertEqual(self.toolbox.deadline, 525.0)
+
+    def test_web_prompt_keeps_the_fast_benchmark_budget(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            agent = Agent(
+                prompt="请检索关于数据库加密和密钥管理的公开资料并整理来源。",
+                llm=_FakeLLM(self.clock, []),  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=self.toolbox,  # type: ignore[arg-type]
+                max_steps=1,
+                clock=self.clock,
+            )
+        self.assertEqual(agent.time_budget, 165.0)
+        self.assertEqual(agent.final_reserve, 30.0)
+
+    def test_explicit_budget_wins_over_cryptanalysis_prompt_extension(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            agent = Agent(
+                prompt="已知密文 KHOOR ZRUOG，请解密。",
+                llm=_FakeLLM(self.clock, []),  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=self.toolbox,  # type: ignore[arg-type]
+                max_steps=1,
+                time_budget=80,
+                final_reserve=15,
+                clock=self.clock,
+            )
+        self.assertEqual(agent.time_budget, 80.0)
+        self.assertEqual(agent.final_reserve, 15.0)
+        self.assertEqual(agent.final_deadline, 65.0)
+
+    def test_cryptanalysis_skill_load_extends_budget_and_returns_time_metadata(
+        self,
+    ) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "load_skill",
+                        {"name": "cryptanalysis"},
+                        "call_load",
+                    )
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {"answer": "技能已加载", "outputs": []},
+                        "call_finish",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses)
+        toolbox = _SkillToolbox(self.cwd)
+        logs: list[str] = []
+        with patch.dict(os.environ, {}, clear=True):
+            agent = Agent(
+                prompt="解决一个需要本地技能的普通任务。",
+                llm=llm,  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=toolbox,  # type: ignore[arg-type]
+                max_steps=5,
+                log=logs.append,
+                clock=self.clock,
+            )
+            self.assertEqual(agent.time_budget, 165.0)
+            agent.run()
+        self.assertEqual(agent.time_budget, 570.0)
+        self.assertEqual(agent.final_reserve, 45.0)
+        self.assertEqual(agent.final_deadline, 525.0)
+        self.assertEqual(toolbox.deadline, 525.0)
+        self.assertTrue(any("[time] 加载技能 cryptanalysis" in line for line in logs))
+        tool_messages = [
+            message
+            for message in llm.calls[1]["messages"]
+            if message.get("role") == "tool"
+        ]
+        self.assertEqual(len(tool_messages), 1)
+        payload = json.loads(tool_messages[0]["content"])
+        self.assertEqual(payload["name"], "cryptanalysis")
+        self.assertEqual(payload["runtime_time"]["profile"], "benchmark")
+        self.assertEqual(payload["runtime_time"]["budget_seconds"], 570.0)
+        self.assertEqual(payload["runtime_time"]["final_reserve_seconds"], 45.0)
+        self.assertEqual(payload["runtime_time"]["remaining_seconds"], 570.0)
 
 
 class AgentCommitmentReviewTests(unittest.TestCase):

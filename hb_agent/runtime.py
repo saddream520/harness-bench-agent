@@ -14,7 +14,11 @@ from .platform_registry import PlatformRegistry
 from .prompt import build_system_prompt
 from .research import ResearchEngine
 from .skills import SkillRegistry
-from .time_policy import LOCAL_COMPUTE_DEFAULT_TIMEOUT, TimePolicy
+from .time_policy import (
+    LOCAL_COMPUTE_DEFAULT_TIMEOUT,
+    SKILL_TIME_EXTENSIONS,
+    TimePolicy,
+)
 from .tool_registry import tool_names
 from .tools import Toolbox
 from .verification import CompletionGate
@@ -108,6 +112,15 @@ def build_runtime(
             "profile": policy.profile,
             "budget_seconds": policy.time_budget,
             "final_reserve_seconds": policy.final_reserve,
+            "skill_extensions": {
+                name: {
+                    "budget_seconds": budget,
+                    "final_reserve_seconds": reserve,
+                }
+                for name, (budget, reserve) in sorted(
+                    SKILL_TIME_EXTENSIONS.items()
+                )
+            },
             "tool_limits": {
                 "web_search_seconds": web.search_timeout,
                 "web_fetch_seconds": web.fetch_timeout,
