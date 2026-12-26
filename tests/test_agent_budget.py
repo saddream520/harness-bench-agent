@@ -202,6 +202,53 @@ class AgentTimeBudgetTests(unittest.TestCase):
             any("未知工具" in message["content"] for message in review_messages)
         )
 
+    def test_step_limit_forces_finish_with_step_reason_not_time(self) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("list_dir", {})],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {"answer": "步数收尾", "outputs": [], "status": "partial"},
+                        "call_finish",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses)
+        logs: list[str] = []
+        agent = Agent(
+            prompt="测试步数耗尽收尾",
+            llm=llm,  # type: ignore[arg-type]
+            trace=self._trace(),
+            toolbox=self.toolbox,  # type: ignore[arg-type]
+            max_steps=1,
+            log=logs.append,
+            time_budget=10,
+            final_reserve=3,
+            clock=self.clock,
+        )
+
+        result = agent.run()
+
+        self.assertEqual(result["answer"], "步数收尾")
+        self.assertEqual(len(llm.calls), 2)
+        self.assertTrue(any("已达到最大步数（1 步）" in line for line in logs))
+        self.assertFalse(any("时间预算接近上限" in line for line in logs))
+        user_messages = [
+            message.get("content", "")
+            for message in llm.calls[1]["messages"]
+            if message.get("role") == "user"
+        ]
+        self.assertTrue(any("步数预算已用尽" in text for text in user_messages))
+        self.assertFalse(any("时间预算即将耗尽" in text for text in user_messages))
+
     def test_forced_finish_accepts_structured_text_with_ignored_tool_call(
         self,
     ) -> None:

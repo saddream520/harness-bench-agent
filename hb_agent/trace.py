@@ -10,6 +10,18 @@ from typing import Any
 from .redact import Redactor
 
 
+# These characters are legal in JSON strings but are treated as line breaks by
+# Python's str.splitlines() and some other line-oriented readers.  Escaping them
+# keeps each record physically on one JSONL line for every reader.
+_LINE_SEPARATOR_ESCAPES = str.maketrans(
+    {
+        "\u0085": "\\u0085",
+        "\u2028": "\\u2028",
+        "\u2029": "\\u2029",
+    }
+)
+
+
 class TraceWriter:
     """Write one UTF-8 JSON object per line, with a strictly sequential seq."""
 
@@ -43,7 +55,7 @@ class TraceWriter:
             ensure_ascii=False,
             separators=(",", ":"),
             default=str,
-        )
+        ).translate(_LINE_SEPARATOR_ESCAPES)
         self._fh.write(line + "\n")
         self._fh.flush()
         self._seq += 1
@@ -81,8 +93,13 @@ def validate_trace_file(path: Path) -> None:
         raise ValueError("trace 路径必须是绝对路径")
     if path.suffix.lower() != ".jsonl":
         raise ValueError("trace 文件扩展名必须是 .jsonl")
-    raw = path.read_text(encoding="utf-8")
-    lines = raw.splitlines()
+    # JSONL records are separated by LF only.  str.splitlines() also splits
+    # on characters such as U+0085, which may legitimately occur inside a JSON
+    # string (for example, in raw output from run_python).
+    raw = path.read_bytes().decode("utf-8")
+    lines = raw.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
     if not lines:
         raise ValueError("trace 至少需要一条记录")
     expected_seq = 0

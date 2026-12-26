@@ -719,6 +719,21 @@ class Agent:
             stop_reason = (
                 "程序检测到连续多步工具调用没有产生新信息，已停止继续取数。"
             )
+        elif reason == "steps":
+            self.log(
+                f"[step {step}] 已达到最大步数（{self.max_steps} 步），"
+                "停止取数并进入强制收尾"
+            )
+            stop_reason = (
+                f"本题的步数预算已用尽（最多 {self.max_steps} 步），"
+                "程序已停止继续取数。"
+            )
+        elif reason == "model":
+            self.log(
+                f"[step {step}] 模型服务持续不可用，"
+                "停止取数并进入强制收尾"
+            )
+            stop_reason = "模型服务持续不可用，程序已停止继续取数。"
         else:
             self.log(
                 f"[step {step}] 时间预算接近上限（剩余约 {remaining:.0f} 秒），"
@@ -874,7 +889,7 @@ class Agent:
     def run(self) -> dict[str, Any]:
         self.trace.user(self.prompt)
         allowed_tools = tool_names(self._tool_schemas())
-        loop_stalled = False
+        forced_reason = "time"
         for step in range(1, self.max_steps + 1):
             if self._remaining_to_final() <= 0:
                 self.log(f"[step {step}] 进入收尾预留时间，停止取数")
@@ -903,6 +918,7 @@ class Agent:
                     self.log(
                         "模型服务持续不可用，转入 partial 兜底收尾并正常输出 <hb_result>"
                     )
+                    forced_reason = "model"
                     break
                 self.messages.append(
                     {
@@ -963,7 +979,7 @@ class Agent:
                     )
                     stalled = self.loop_guard.note_step([])
                     if self._stall_grace_exhausted(step, stalled):
-                        loop_stalled = True
+                        forced_reason = "loop"
                         break
                     continue
                 if not content.strip():
@@ -1196,15 +1212,17 @@ class Agent:
                 break
             stalled = self.loop_guard.note_step(step_results)
             if self._stall_grace_exhausted(step, stalled):
-                loop_stalled = True
+                forced_reason = "loop"
                 break
+        else:
+            forced_reason = "steps"
 
         if self._captured is None:
             final_step = max(1, step) if "step" in locals() else 1
             if self._remaining_to_deadline() > 2.0:
                 self._forced_finish(
                     final_step,
-                    reason="loop" if loop_stalled else "time",
+                    reason=forced_reason,
                 )
         if self._captured is None:
             last_rejected = self._last_rejected_answer
