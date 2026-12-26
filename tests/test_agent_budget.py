@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -66,10 +67,12 @@ class _FakeLLM:
         clock: _Clock,
         responses: list[dict[str, Any]],
         advance_on_first: float = 0.0,
+        advance_by_call: dict[int, float] | None = None,
     ) -> None:
         self.clock = clock
         self.responses = list(responses)
         self.advance_on_first = advance_on_first
+        self.advance_by_call = dict(advance_by_call or {})
         self.calls: list[dict[str, Any]] = []
 
     def chat(
@@ -79,9 +82,17 @@ class _FakeLLM:
         **kwargs: Any,
     ) -> dict[str, Any]:
         index = len(self.calls)
-        self.calls.append({"messages": messages, "tools": tools, **kwargs})
+        self.calls.append(
+            {
+                "messages": copy.deepcopy(messages),
+                "tools": copy.deepcopy(tools),
+                **kwargs,
+            }
+        )
         if index == 0 and self.advance_on_first:
             self.clock.now += self.advance_on_first
+        if index in self.advance_by_call:
+            self.clock.now += self.advance_by_call[index]
         return self.responses[index]
 
 
@@ -111,7 +122,7 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.addCleanup(trace.close)
         return trace
 
-    def test_final_reserve_forces_time_aware_finish(self) -> None:
+    def test_submission_point_is_advisory_and_agent_chooses_finish(self) -> None:
         responses = [
             {
                 "role": "assistant",
@@ -131,33 +142,159 @@ class AgentTimeBudgetTests(unittest.TestCase):
             },
         ]
         llm = _FakeLLM(self.clock, responses, advance_on_first=7.1)
+        logs: list[str] = []
         agent = Agent(
             prompt="测试时间预算",
             llm=llm,  # type: ignore[arg-type]
             trace=self._trace(),
             toolbox=self.toolbox,  # type: ignore[arg-type]
             max_steps=10,
-            log=lambda _message: None,
+            log=logs.append,
             time_budget=10,
             final_reserve=3,
             clock=self.clock,
         )
         result = agent.run()
         self.assertEqual(result["answer"], "time-aware")
-        self.assertEqual(self.toolbox.deadline, 7.0)
+        initial_user = llm.calls[0]["messages"][1]["content"]
+        self.assertIn("【运行时·时间状态】", initial_user)
+        self.assertIn("总预算 10 秒", initial_user)
+        self.assertIn("建议提交时刻设在硬截止前约 3 秒", initial_user)
+        self.assertIn("硬截止还剩约 10.0 秒", initial_user)
+        # The submission point is advisory. Normal tools and model calls may
+        # continue past it, but must stop before the final safety-net window.
+        self.assertEqual(self.toolbox.deadline, 7.5)
         self.assertEqual(len(self.toolbox.calls), 1)
         self.assertEqual(len(llm.calls), 2)
-        self.assertEqual(llm.calls[0]["deadline"], 7.0)
-        self.assertEqual(llm.calls[1]["max_attempts"], 1)
-        self.assertAlmostEqual(llm.calls[1]["deadline"], 9.5)
-        self.assertAlmostEqual(llm.calls[1]["timeout"], 1.9)
-        self.assertEqual(
-            {
-                schema.get("function", {}).get("name")
-                for schema in llm.calls[1]["tools"]
-            },
-            {"finish"},
+        self.assertEqual(llm.calls[0]["deadline"], 7.5)
+        self.assertEqual(llm.calls[1]["max_attempts"], 3)
+        self.assertAlmostEqual(llm.calls[1]["deadline"], 7.5)
+        self.assertIsNone(llm.calls[1]["timeout"])
+        self.assertGreater(
+            len(llm.calls[1]["tools"]),
+            1,
         )
+        status_messages = [
+            message["content"]
+            for message in llm.calls[1]["messages"]
+            if message.get("role") == "user"
+            and message.get("content", "").startswith("【运行时·时间状态】")
+        ]
+        self.assertTrue(status_messages)
+        self.assertIn("已到建议提交时刻", status_messages[-1])
+        self.assertIn("硬截止还剩约 2.9 秒", status_messages[-1])
+        self.assertIn("不会仅因为到了这个建议时刻就强制收尾", status_messages[-1])
+        refreshed_task = llm.calls[1]["messages"][1]["content"]
+        self.assertNotIn("【运行时·时间状态】", refreshed_task)
+        self.assertIn("任务：", refreshed_task)
+        self.assertFalse(any("最后安全兜底" in line for line in logs))
+
+    def test_refresh_removes_initial_status_from_multimodal_task(self) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("list_dir", {})],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {"answer": "multimodal-time-aware", "outputs": []},
+                        "call_finish",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses, advance_on_first=7.1)
+        image_part = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AA=="},
+        }
+
+        def to_multimodal(text: str, log: object = None) -> list[dict[str, Any]]:
+            return [{"type": "text", "text": text}, dict(image_part)]
+
+        with patch(
+            "hb_agent.agent.build_initial_content",
+            side_effect=to_multimodal,
+        ):
+            agent = Agent(
+                prompt="测试带图片任务的时间状态刷新",
+                llm=llm,  # type: ignore[arg-type]
+                trace=self._trace(),
+                toolbox=self.toolbox,  # type: ignore[arg-type]
+                max_steps=10,
+                time_budget=10,
+                final_reserve=3,
+                clock=self.clock,
+            )
+        agent.run()
+
+        initial_parts = llm.calls[0]["messages"][1]["content"]
+        self.assertIn("【运行时·时间状态】", initial_parts[0]["text"])
+        refreshed_parts = llm.calls[1]["messages"][1]["content"]
+        self.assertNotIn("【运行时·时间状态】", refreshed_parts[0]["text"])
+        self.assertIn("任务：", refreshed_parts[0]["text"])
+        self.assertEqual(refreshed_parts[1], image_part)
+        last_user = llm.calls[1]["messages"][-1]
+        self.assertEqual(last_user["role"], "user")
+        self.assertTrue(last_user["content"].startswith("【运行时·时间状态】"))
+
+    def test_tool_remains_available_briefly_after_submission_point(self) -> None:
+        responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("list_dir", {})],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("read_file", {"path": "notes.txt"})],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call(
+                        "finish",
+                        {"answer": "完成额外验证后主动提交", "outputs": []},
+                        "call_finish",
+                    )
+                ],
+            },
+        ]
+        llm = _FakeLLM(self.clock, responses, advance_by_call={0: 7.1})
+        logs: list[str] = []
+        agent = Agent(
+            prompt="测试建议提交时刻后的自主判断",
+            llm=llm,  # type: ignore[arg-type]
+            trace=self._trace(),
+            toolbox=self.toolbox,  # type: ignore[arg-type]
+            max_steps=10,
+            log=logs.append,
+            time_budget=10,
+            final_reserve=3,
+            clock=self.clock,
+        )
+
+        result = agent.run()
+
+        self.assertEqual(result["answer"], "完成额外验证后主动提交")
+        self.assertEqual(
+            [name for name, _ in self.toolbox.calls],
+            ["list_dir", "read_file"],
+        )
+        self.assertEqual(len(llm.calls), 3)
+        self.assertGreater(
+            len(llm.calls[1]["tools"]),
+            1,
+        )
+        self.assertIsNone(llm.calls[1]["timeout"])
+        self.assertFalse(any("最后安全兜底" in line for line in logs))
 
     def test_unregistered_tool_is_not_executed(self) -> None:
         responses = [
@@ -249,7 +386,7 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertTrue(any("步数预算已用尽" in text for text in user_messages))
         self.assertFalse(any("时间预算即将耗尽" in text for text in user_messages))
 
-    def test_forced_finish_accepts_structured_text_with_ignored_tool_call(
+    def test_time_safety_net_accepts_structured_text_with_ignored_tool_call(
         self,
     ) -> None:
         final_text = json.dumps(
@@ -273,26 +410,54 @@ class AgentTimeBudgetTests(unittest.TestCase):
                     )
                 ],
             },
+            {
+                "role": "assistant",
+                "content": final_text,
+                "tool_calls": [
+                    _tool_call(
+                        "web_search",
+                        {"query": "ignored"},
+                        "call_ignored",
+                    )
+                ],
+            },
         ]
-        llm = _FakeLLM(self.clock, responses, advance_on_first=7.1)
+        llm = _FakeLLM(
+            self.clock,
+            responses,
+            advance_by_call={0: 7.1, 1: 0.6},
+        )
+        logs: list[str] = []
         agent = Agent(
             prompt="测试强制收尾文字兜底",
             llm=llm,  # type: ignore[arg-type]
             trace=self._trace(),
             toolbox=self.toolbox,  # type: ignore[arg-type]
             max_steps=10,
-            log=lambda _message: None,
+            log=logs.append,
             time_budget=10,
             final_reserve=3,
             clock=self.clock,
         )
         result = agent.run()
         self.assertEqual(result["answer"], "结构化收尾")
-        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(len(llm.calls), 3)
+        self.assertGreater(
+            len(llm.calls[1]["tools"]),
+            1,
+        )
+        self.assertIn("安全兜底窗口", "\n".join(logs))
+        self.assertTrue(
+            any(
+                "最后安全兜底" in message.get("content", "")
+                for message in llm.calls[2]["messages"]
+                if message.get("role") == "user"
+            )
+        )
         self.assertEqual(
             {
                 schema.get("function", {}).get("name")
-                for schema in llm.calls[1]["tools"]
+                for schema in llm.calls[2]["tools"]
             },
             {"finish"},
         )
@@ -301,7 +466,7 @@ class AgentTimeBudgetTests(unittest.TestCase):
             ["list_dir"],
         )
 
-    def test_forced_finish_accepts_plain_text_with_ignored_tool_call(self) -> None:
+    def test_time_safety_net_accepts_plain_text_with_ignored_tool_call(self) -> None:
         responses = [
             {
                 "role": "assistant",
@@ -319,21 +484,46 @@ class AgentTimeBudgetTests(unittest.TestCase):
                     )
                 ],
             },
+            {
+                "role": "assistant",
+                "content": "收尾阶段的纯文字回答",
+                "tool_calls": [
+                    _tool_call(
+                        "web_search",
+                        {"query": "ignored"},
+                        "call_ignored",
+                    )
+                ],
+            },
         ]
-        llm = _FakeLLM(self.clock, responses, advance_on_first=7.1)
+        llm = _FakeLLM(
+            self.clock,
+            responses,
+            advance_by_call={0: 7.1, 1: 0.6},
+        )
+        logs: list[str] = []
         agent = Agent(
             prompt="测试强制收尾纯文本兜底",
             llm=llm,  # type: ignore[arg-type]
             trace=self._trace(),
             toolbox=self.toolbox,  # type: ignore[arg-type]
             max_steps=10,
-            log=lambda _message: None,
+            log=logs.append,
             time_budget=10,
             final_reserve=3,
             clock=self.clock,
         )
         result = agent.run()
         self.assertEqual(result["answer"], "收尾阶段的纯文字回答")
+        self.assertEqual(len(llm.calls), 3)
+        self.assertIn("安全兜底窗口", "\n".join(logs))
+        self.assertEqual(
+            {
+                schema.get("function", {}).get("name")
+                for schema in llm.calls[2]["tools"]
+            },
+            {"finish"},
+        )
         self.assertEqual(
             [name for name, _ in self.toolbox.calls],
             ["list_dir"],
@@ -432,7 +622,7 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertEqual(agent.final_reserve, 45.0)
         self.assertEqual(agent.deadline, 570.0)
         self.assertEqual(agent.final_deadline, 525.0)
-        self.assertEqual(self.toolbox.deadline, 525.0)
+        self.assertEqual(self.toolbox.deadline, 565.0)
 
     def test_web_prompt_keeps_the_fast_benchmark_budget(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -508,7 +698,7 @@ class AgentTimeBudgetTests(unittest.TestCase):
         self.assertEqual(agent.time_budget, 570.0)
         self.assertEqual(agent.final_reserve, 45.0)
         self.assertEqual(agent.final_deadline, 525.0)
-        self.assertEqual(toolbox.deadline, 525.0)
+        self.assertEqual(toolbox.deadline, 565.0)
         self.assertTrue(any("[time] 加载技能 cryptanalysis" in line for line in logs))
         tool_messages = [
             message

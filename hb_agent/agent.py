@@ -175,8 +175,9 @@ class Agent:
             task_kind=detect_task_kind(prompt),
         )
         self._apply_time_policy(policy)
+        self._initial_time_guidance = self._time_status_text()
         initial_content = build_initial_content(
-            initial_user_message(prompt),
+            initial_user_message(prompt, time_guidance=self._initial_time_guidance),
             self.log,
         )
         if max_steps is None:
@@ -227,6 +228,115 @@ class Agent:
     def _remaining_to_deadline(self) -> float:
         return self.deadline - self._clock()
 
+    def _final_safety_window(self) -> float:
+        """Seconds before the hard deadline reserved for the last-resort path.
+
+        The advisory submission point (`final_deadline`) stays fully under the
+        agent's control.  This smaller window is only a hard safety net so a
+        run that ignores every reminder can still try one finish-only salvage
+        call before the process loses its total budget.
+        """
+        return min(
+            self.final_reserve,
+            max(2.5, min(5.0, self.final_reserve / 2.0)),
+        )
+
+    def _normal_execution_deadline(self) -> float:
+        """Latest time normal model/tool calls may consume.
+
+        The remaining safety window belongs exclusively to finalization, so a
+        slow normal tool or request cannot consume the last salvage attempt.
+        """
+        return self.deadline - self._final_safety_window()
+
+    def _time_status_text(self) -> str:
+        """Render a truthful, model-facing time status from the runtime clock."""
+        now = self._clock()
+        remaining_hard = max(0.0, self.deadline - now)
+        remaining_recommended = max(0.0, self.final_deadline - now)
+        elapsed = max(0.0, min(now, self.deadline) - self._started_at)
+        head = (
+            "【运行时·时间状态】"
+            f"profile={self.time_profile}；总预算 {self.time_budget:g} 秒，"
+            f"已用约 {elapsed:.1f} 秒。"
+        )
+        submit_point = (
+            f"建议提交时刻设在硬截止前约 {self.final_reserve:g} 秒"
+        )
+        if remaining_hard <= self._final_safety_window():
+            return head + (
+                f"硬截止仅剩约 {remaining_hard:.1f} 秒，已进入最后安全兜底窗口。"
+                "请立即基于已有证据调用 finish；"
+                "如果还有未验证缺口，请如实以 status=partial 提交。"
+            )
+        if remaining_recommended <= 0:
+            return head + (
+                f"已到建议提交时刻（即硬截止前约 {self.final_reserve:g} 秒；"
+                f"当前硬截止还剩约 {remaining_hard:.1f} 秒）。"
+                "时间由你自主管理："
+                "建议现在停止开启新的低价值探索，优先整理并主动调用 finish；"
+                "尚未验证的部分请如实以 status=partial 提交。"
+                "程序不会仅因为到了这个建议时刻就强制收尾。"
+            )
+        return head + (
+            f"{submit_point}（当前距该时刻约 {remaining_recommended:.1f} 秒）；"
+            f"硬截止还剩约 {remaining_hard:.1f} 秒。"
+            "时间由你自主管理：请结合任务进度、验证需求和收尾成本规划节奏，"
+            "临近建议提交时刻主动收敛并调用 finish；"
+            "不要等程序提醒，也不要在临近硬截止时才开始整理。"
+        )
+
+    def _refresh_time_status(self) -> None:
+        """Replace the previous runtime-generated status with a fresh one.
+
+        Keep this as a standalone user message rather than editing tool
+        results: tool payloads may be JSON that the model parses, and changing
+        them would break the tool-result contract.  The initial status is
+        removed from the task message (including its multimodal text part) so
+        older numbers cannot compete with the latest observation.
+        """
+        prefix = "【运行时·时间状态】"
+        fresh = self._time_status_text()
+        old_initial = self._initial_time_guidance
+        kept: list[dict[str, Any]] = []
+        for message in self.messages:
+            if message.get("role") != "user":
+                kept.append(message)
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                if content.startswith(prefix):
+                    continue
+                if old_initial and old_initial in content:
+                    message = {
+                        **message,
+                        "content": content.replace(old_initial, "", 1),
+                    }
+            elif isinstance(content, list):
+                parts: list[Any] = []
+                changed = False
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and old_initial in part["text"]
+                    ):
+                        parts.append(
+                            {
+                                **part,
+                                "text": part["text"].replace(old_initial, "", 1),
+                            }
+                        )
+                        changed = True
+                    else:
+                        parts.append(part)
+                if changed:
+                    message = {**message, "content": parts}
+            kept.append(message)
+        self.messages = kept
+        self.messages.append({"role": "user", "content": fresh})
+
     def _apply_time_policy(self, policy: TimePolicy) -> None:
         self.time_policy = policy
         self.time_profile = policy.profile
@@ -236,7 +346,9 @@ class Agent:
         self.final_deadline = self.deadline - self.final_reserve
         deadline_setter = getattr(self.toolbox, "set_deadline", None)
         if callable(deadline_setter):
-            deadline_setter(self.final_deadline)
+            # Normal tools may continue past the advisory submission point,
+            # but cannot consume the final safety window.
+            deadline_setter(self._normal_execution_deadline())
 
     def _runtime_time_metadata(self) -> dict[str, Any]:
         return {
@@ -704,7 +816,7 @@ class Agent:
         return True
 
     def _forced_finish(self, step: int, *, reason: str = "time") -> None:
-        """Use the reserved time for finalization, with one repair round."""
+        """Last-resort finalization for step/loop/model/end-of-budget stops."""
         if self._captured is not None:
             return
         remaining = self._remaining_to_deadline()
@@ -736,20 +848,21 @@ class Agent:
             stop_reason = "模型服务持续不可用，程序已停止继续取数。"
         else:
             self.log(
-                f"[step {step}] 时间预算接近上限（剩余约 {remaining:.0f} 秒），"
-                "停止取数并进入强制收尾"
+                f"[step {step}] 已进入硬截止前的最后安全兜底窗口"
+                f"（剩余约 {remaining:.0f} 秒），停止取数并请求最终提交"
             )
             stop_reason = (
-                f"本题时间预算即将耗尽，现在只剩约 {max(0, int(remaining))} 秒。"
-                "所有检索和执行工具均已停止。"
+                f"本题的自主时间管理阶段已经结束，硬截止前仅剩约 "
+                f"{max(0, int(remaining))} 秒。"
+                "程序已停止继续取数，进入最后的安全兜底。"
             )
         self.messages.append(
             {
                 "role": "user",
                 "content": (
-                    "【程序强制收尾】"
+                    ("【程序最后安全兜底】" if reason == "time" else "【程序强制收尾】")
                     + stop_reason
-                    + "现在必须立即调用 finish(answer, outputs) 提交简洁最终回答。"
+                    + "请立即调用 finish(answer, outputs) 提交简洁最终回答。"
                     "只能使用已有证据；无法确认的部分请如实简短说明，不要编造。"
                     "若验收未通过且时间预算仍允许，程序会再给一次修正机会。"
                 ),
@@ -891,15 +1004,17 @@ class Agent:
         allowed_tools = tool_names(self._tool_schemas())
         forced_reason = "time"
         for step in range(1, self.max_steps + 1):
-            if self._remaining_to_final() <= 0:
-                self.log(f"[step {step}] 进入收尾预留时间，停止取数")
+            if self._remaining_to_deadline() <= self._final_safety_window():
+                self.log(
+                    f"[step {step}] 已进入硬截止前的最后安全兜底窗口，"
+                    "停止继续取数"
+                )
                 break
-            if self._remaining_to_deadline() <= 2.0:
-                self.log(f"[step {step}] 时间预算耗尽，停止执行")
-                break
+            if step > 1:
+                self._refresh_time_status()
             try:
                 message = self._chat_with_context(
-                    deadline=self.final_deadline,
+                    deadline=self._normal_execution_deadline(),
                     step=step,
                 )
             except ModelError as exc:
@@ -912,7 +1027,6 @@ class Agent:
                 self.log(f"[step {step}] 模型调用失败（第 {self._model_errors} 次）: {exc}")
                 if (
                     self._model_errors >= 2
-                    or self._remaining_to_final() <= 0
                     or self._remaining_to_deadline() <= 4.0
                 ):
                     self.log(
@@ -1136,8 +1250,11 @@ class Agent:
                         }
                     )
                     continue
-                if self._remaining_to_deadline() <= 2.0:
-                    result = "工具错误: 时间预算耗尽，未执行该调用"
+                if self._remaining_to_deadline() <= self._final_safety_window():
+                    result = (
+                        "工具错误: 已进入硬截止前的最后安全兜底窗口，"
+                        "未执行该调用；请使用已有证据立即 finish"
+                    )
                     self.trace.tool(name, args, result)
                     self.messages.append(
                         {
@@ -1199,13 +1316,6 @@ class Agent:
                         "content": result,
                     }
                 )
-                if self._remaining_to_final() <= 20.0:
-                    self.messages[-1]["content"] += (
-                        "\n\n（程序提示：距强制收尾约 "
-                        f"{max(0, int(self._remaining_to_final()))} 秒。"
-                        "请立即基于已有证据调用 finish(answer, outputs)，"
-                        "不要再调用检索或执行工具。）"
-                    )
                 if name not in {"finish", "unknown"} and parse_error:
                     self.log(f"[step {step}] 工具 {name} 完成")
             if self._captured is not None:
@@ -1219,7 +1329,7 @@ class Agent:
 
         if self._captured is None:
             final_step = max(1, step) if "step" in locals() else 1
-            if self._remaining_to_deadline() > 2.0:
+            if self._remaining_to_deadline() > 1.5:
                 self._forced_finish(
                     final_step,
                     reason=forced_reason,
