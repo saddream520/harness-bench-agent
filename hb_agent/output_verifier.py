@@ -249,6 +249,65 @@ _UNRESOLVED_OUTPUT_RE = (
     ),
 )
 
+# A file mention in an explanatory, definitional, or code-tutorial prompt is
+# not itself a deliverable.  These cues deliberately describe the *request
+# form* (question / explanation / code example) instead of the bare verbs
+# "write" or "save", because those verbs also occur in real delivery tasks.
+_INFORMATIONAL_START_RE = re.compile(
+    r"^(?:"
+    r"(?:请问)?(?:请)?(?:简要|简单|详细)?"
+    r"(?:解释|说明|介绍|讲解|概述|简述|总结|归纳|比较|对比|辨析)"
+    r"|(?:请问)?(?:如何|怎么|怎样|为什么|为何|什么是)"
+    r"|(?:please\s+)?(?:explain|describe|summarize|summarise|define|discuss|"
+    r"compare|contrast|outline)\b"
+    r"|(?:can|could|would|will)\s+you\s+(?:explain|describe|summarize|"
+    r"summarise|define|discuss|compare|outline|tell)\b"
+    r"|(?:what|why|how|which|when|where|who)\b"
+    r"|i\s+(?:want|would\s+like)\s+to\s+know\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CODE_TUTORIAL_RE = re.compile(
+    r"(?:编写|写|实现|给出|提供|展示|演示|举|编)[^。！？!?\n]{0,16}?"
+    r"(?:函数|方法|代码|脚本|程序|类|示例|例子|伪代码|片段)"
+    r"|(?:write|implement|show|give|provide|demonstrate|create|build|develop)\b"
+    r"[^.!?\n]{0,40}?\b(?:function|method|code|snippet|script|program|class|"
+    r"example|demo|pseudocode|sample)\b",
+    re.IGNORECASE,
+)
+
+_QUESTION_PREFIX_RE = re.compile(
+    r"(?:如何|怎么|怎样|为什么|为何)"
+    r"|\bhow\s+(?:do|does|can|should|would|to)\b"
+    r"|\bwhat\s+(?:does|is|are)\b"
+    r"|\bwhy\b",
+    re.IGNORECASE,
+)
+
+_FILE_CONCEPT_RE = re.compile(
+    r"(?:的含义|是什么意思|是什么|什么意思|的用法|怎么用|的用途|的作用|"
+    r"的概念|的定义|\b(?:mean|means|meaning|definition|concept|usage|"
+    r"stands\s+for)\b)",
+    re.IGNORECASE,
+)
+
+# A path may put ASCII-separated direct children in prose "output 目录下的
+# report.txt" or "output 文件夹里的 report.txt".  Expand the base span to the
+# directory word so the directory name itself is protected from marker scans.
+_DIRECTORY_REFERENCE_RE = re.compile(
+    r"(?P<dir>[A-Za-z0-9_.-]+)\s*(?:目录|文件夹)\s*"
+    r"(?:下|中|里|内)?\s*(?:的)?\s*$"
+)
+
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_DESCRIPTION_PREFIX_RE = re.compile(
+    r"\b(?:the|a|an|report|reports|file|files|document|documents|page|pages|"
+    r"deliverable|deliverables|output|outputs|spreadsheet|presentation|"
+    r"pdf|html|excel|word|csv|text)\b",
+    re.IGNORECASE,
+)
+
 
 def _clean_path_token(value: str) -> str:
     cleaned = value.strip().strip("`'\"“”‘’「」『』")
@@ -276,6 +335,59 @@ def _file_spans(text: str) -> list[tuple[int, int, str]]:
             continue
         spans.append((start, end, path))
     return spans
+
+
+def _expand_directory_phrase_spans(
+    text: str,
+    spans: list[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    """Turn ``output 目录下的 report.txt`` into ``output/report.txt``."""
+    expanded: list[tuple[int, int, str]] = []
+    for start, end, path in spans:
+        match = _DIRECTORY_REFERENCE_RE.search(text[:start])
+        if match:
+            dirname = match.group("dir")
+            expanded.append((match.start("dir"), end, f"{dirname}/{path}"))
+        else:
+            expanded.append((start, end, path))
+    return expanded
+
+
+def _drop_description_prefixed_extras(
+    text: str,
+    extras: list[tuple[int, int, str]],
+    base_spans: list[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    """Do not let a wider verb-adjacent guess swallow the real base filename.
+
+    For "请生成PDF格式的报告 final.pdf。" the base regex already finds
+    ``final.pdf`` while the marker parser guesses ``PDF格式的报告 final.pdf``.
+    A guess without any path separator that contains a valid base path and a
+    descriptive prefix is discarded.  Genuine slash paths such as
+    ``output/final report.txt`` are kept, and a real spaced filename such as
+    ``final report.txt`` (ASCII prefix, no descriptive token) is preserved.
+    """
+    kept: list[tuple[int, int, str]] = []
+    for start, end, path in extras:
+        discard = False
+        for base_start, base_end, base_path in base_spans:
+            if not (start <= base_start and base_end <= end):
+                continue
+            if path.casefold() == base_path.casefold():
+                continue
+            if "/" in path or "\\" in path:
+                continue
+            prefix = text[start:base_start]
+            if (
+                not prefix.strip()
+                or _CJK_RE.search(path)
+                or _DESCRIPTION_PREFIX_RE.search(prefix)
+            ):
+                discard = True
+                break
+        if not discard:
+            kept.append((start, end, path))
+    return kept
 
 
 def _strip_path_leadin(value: str) -> str:
@@ -399,6 +511,13 @@ def _marker_events(
                 if any(start < file_end and end > file_start
                        for file_start, file_end, _ in file_spans):
                     continue
+                # A directory component such as ``output/final report.txt`` is
+                # not an output marker.  Without this guard, the word
+                # "output" truncates the path recovered from the real verb.
+                if (end < len(text) and text[end] in "/\\") or (
+                    start > 0 and text[start - 1] in "/\\"
+                ):
+                    continue
                 events.append((start, end, kind))
     return events
 
@@ -410,10 +529,12 @@ def _output_marker_is_negated(text: str, start: int) -> bool:
 def required_output_paths(prompt: str) -> tuple[str, ...]:
     """Extract files the prompt explicitly asks the agent to create/deliver."""
     text = prompt or ""
-    base_spans = _file_spans(text)
+    base_spans = _expand_directory_phrase_spans(text, _file_spans(text))
     events = _marker_events(text, base_spans)
+    extras = _marker_adjacent_file_spans(text, events)
+    extras = _drop_description_prefixed_extras(text, extras, base_spans)
     spans = _merge_file_spans(
-        base_spans + _marker_adjacent_file_spans(text, events)
+        base_spans + extras
     )
     if not spans:
         return ()
@@ -460,12 +581,32 @@ def required_output_paths(prompt: str) -> tuple[str, ...]:
     return tuple(required)
 
 
+def _informational_file_mention(
+    text: str,
+    match: re.Match[str],
+) -> bool:
+    """Whether a file verb in this prompt is a concept/tutorial reference."""
+    stripped = text.lstrip()
+    if _INFORMATIONAL_START_RE.match(stripped):
+        return True
+    if _CODE_TUTORIAL_RE.search(text):
+        return True
+    before = text[:match.start()]
+    if _QUESTION_PREFIX_RE.search(before):
+        return True
+    return bool(
+        _FILE_CONCEPT_RE.search(text[match.start():match.end() + 32])
+    )
+
+
 def _output_requirement_unresolved(prompt: str) -> bool:
     """Whether the prompt asks for a file but no parseable path was found."""
     text = prompt or ""
     for pattern in _UNRESOLVED_OUTPUT_RE:
         for match in pattern.finditer(text):
             if _output_marker_is_negated(text, match.start()):
+                continue
+            if _informational_file_mention(text, match):
                 continue
             return True
     return False

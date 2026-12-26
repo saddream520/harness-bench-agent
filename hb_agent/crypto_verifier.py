@@ -1216,9 +1216,8 @@ def _proof_strength(
     """Decide whether replay-valid evidence is hard or only heuristic.
 
     Hard proofs are one of:
-      * a prompt crib that covers the candidate or leaves a semantically
-        meaningful residual (a short flag prefix alone proves nothing about
-        the rest of the candidate);
+      * a prompt crib that itself covers the entire candidate (a prefix or
+        partial crib proves nothing about the unexplained remainder);
       * a pure mechanical encoding chain;
       * RSA exponentiation relation checked by the gate;
       * independent bidirectional replay + non-trivial parameters + semantic
@@ -1244,25 +1243,17 @@ def _proof_strength(
         )
         if prompt_grounded:
             # Constraints are prefixes of the candidate (checked by
-            # _verify_proof).  A short prompt crib such as "flag{" only
-            # establishes the prefix; the unexplained remainder must still be
-            # meaningful independent evidence.  An exact full candidate crib
-            # needs no residual quality check.
-            matching = [
-                constraint
+            # _verify_proof).  A crib such as "flag{" or "FRET" only
+            # establishes a prefix; the unexplained remainder must still pass
+            # the independent checks below.  "Residual looks like English" is
+            # not independent evidence, so only full candidate coverage is a
+            # prompt-crib proof.
+            compact_candidate = _compact(candidate).lower()
+            if any(
+                _compact(constraint).lower() == compact_candidate
                 for constraint in constraints
-                if candidate.lower().startswith(constraint.lower())
-            ]
-            if matching:
-                longest = max(matching, key=len)
-                residual = candidate[len(longest):]
-                if not residual.strip():
-                    return True, "prompt_crib"
-                residual_ok, _ratio, _letters = _semantic_quality(residual)
-                if residual_ok:
-                    return True, "prompt_crib"
-                # Do not return a hard verdict here: continue with the
-                # kind-specific replay and whole-candidate semantic checks.
+            ):
+                return True, "prompt_crib"
 
     if kind == "encoding_chain":
         layers = proof.get("layers")

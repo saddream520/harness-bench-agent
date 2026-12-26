@@ -28,6 +28,7 @@ from hb_agent.verification import (
 
 
 _FLAG_PROMPT = "已知 flag 前缀是 FRET{，密文 UIVG{GVHG}，请解密得到 flag。"
+_FULL_FLAG_PROMPT = "已知完整明文是 FRET{TEST}，密文 UIVG{GVHG}，请解密得到 flag。"
 _CAESAR_PROMPT = "已知明文前缀 HELLO，密文 KHOOR ZRUOG，请解密。"
 _SUBSTITUTION_PROMPT = "已知明文前缀 FRET，密文 UIVG GVHG，请解密。"
 
@@ -71,6 +72,12 @@ def _caesar_proof(*, constraint_verified: bool = True) -> dict[str, Any]:
             "verified": constraint_verified,
         },
     }
+
+
+def _complete_atbash_proof() -> dict[str, Any]:
+    proof = _atbash_proof(heuristic_only=False)
+    proof["constraint_evidence"]["known_prefixes"] = ["FRET{TEST}"]
+    return proof
 
 
 def _substitution_proof(
@@ -153,9 +160,15 @@ class CryptoProofVerifierTests(unittest.TestCase):
         )
 
     def test_valid_substitution_proof_is_replayed(self) -> None:
-        payload = {"crypto_proof": _substitution_proof()}
+        proof = _substitution_proof()
+        proof["constraint_evidence"]["known_prefixes"] = ["FRET TEST"]
+        payload = {"crypto_proof": proof}
         result = self.verifier.verify(
-            _context(_SUBSTITUTION_PROMPT, "FRET TEST", payload)
+            _context(
+                "已知完整明文是 FRET TEST，密文 UIVG GVHG，请解密。",
+                "FRET TEST",
+                payload,
+            )
         )
         self.assertEqual(result.status, "passed", result)
 
@@ -269,6 +282,50 @@ class CryptoProofVerifierTests(unittest.TestCase):
         )
         self.assertEqual(empty_result.status, "blocked", empty_result)
 
+    def test_english_looking_residual_does_not_rescue_partial_crib(self) -> None:
+        candidate = "flag{this is a made up answer}"
+        key = "flagthisisamadeupanswer"
+        ciphertext = "kwam{moqk qk a yagi oe aaksii}"
+        prompt = f"已知 flag 前缀是 flag{{，密文 {ciphertext}，请解密得到 flag。"
+        proof = {
+            "kind": "vigenere",
+            "ciphertext": ciphertext,
+            "candidate": candidate,
+            "key": key,
+            "schema_version": 3,
+            "heuristic_only": False,
+            "constraint_evidence": {
+                "known_prefixes": ["flag{"],
+                "known_plaintexts": [],
+                "constraints_supplied": True,
+                "crib_source": "prompt",
+                "verified": True,
+            },
+        }
+        self.assertEqual(sum(char.isalpha() for char in key), 23)
+
+        result = self.verifier.verify(
+            _context(prompt, candidate, {"crypto_proof": proof})
+        )
+        self.assertEqual(result.status, "blocked", result)
+        self.assertEqual(result.details.get("heuristic_proofs"), 1)
+        self.assertTrue(
+            any("启发式" in reason for reason in result.reasons),
+            result,
+        )
+
+        # An unverified Vigenere candidate may still be reported honestly as
+        # partial; only an exact delivery based on it is forbidden.
+        partial = self.verifier.verify(
+            _context(
+                prompt,
+                f"候选是 {candidate}，但尚未验证（partial）。",
+                {"crypto_proof": proof},
+                "partial",
+            )
+        )
+        self.assertEqual(partial.status, "partial", partial)
+
     def test_complete_prompt_grounded_crib_is_still_strong(self) -> None:
         proof = _atbash_proof(heuristic_only=False)
         proof["constraint_evidence"]["known_prefixes"] = ["FRET{TEST}"]
@@ -381,12 +438,12 @@ class CryptoProofVerifierTests(unittest.TestCase):
             "candidates": [
                 {
                     "candidate": "FRET{TEST}",
-                    "crypto_proof": _atbash_proof(heuristic_only=False),
+                    "crypto_proof": _complete_atbash_proof(),
                 }
             ],
         }
         result = self.verifier.verify(
-            _context(_FLAG_PROMPT, "FRET{TEST}", payload)
+            _context(_FULL_FLAG_PROMPT, "FRET{TEST}", payload)
         )
         self.assertEqual(result.status, "passed")
         self.assertEqual(result.details["proofs"], 1)
@@ -446,9 +503,9 @@ class CryptoProofVerifierTests(unittest.TestCase):
     def test_flagged_answer_examples_do_not_override_a_valid_candidate(self) -> None:
         result = self.verifier.verify(
             _context(
-                _FLAG_PROMPT,
+                _FULL_FLAG_PROMPT,
                 "失败示例 FRET{WRONG}；最终采用 FRET{TEST}。",
-                {"crypto_proof": _atbash_proof(heuristic_only=False)},
+                {"crypto_proof": _complete_atbash_proof()},
             )
         )
         self.assertEqual(result.status, "passed", result)
@@ -674,7 +731,7 @@ class AgentFinishGateTests(unittest.TestCase):
         return agent, llm
 
     def test_finish_is_rejected_until_model_returns_verified_proof(self) -> None:
-        proof_payload = {"crypto_proof": _atbash_proof(heuristic_only=False)}
+        proof_payload = {"crypto_proof": _complete_atbash_proof()}
         responses = [
             {
                 "role": "assistant",
@@ -699,7 +756,11 @@ class AgentFinishGateTests(unittest.TestCase):
                 ],
             },
         ]
-        agent, llm = self._agent(responses, _run_python(proof_payload))
+        agent, llm = self._agent(
+            responses,
+            _run_python(proof_payload),
+            prompt=_FULL_FLAG_PROMPT,
+        )
         result = agent.run()
         self.assertEqual(result["answer"], "FRET{TEST}")
         self.assertEqual(len(llm.calls), 2)
@@ -1278,6 +1339,67 @@ class OutputVerifierTests(unittest.TestCase):
                     workspace=self.cwd,
                 )
                 self.assertTrue(report.passed, report)
+
+    def test_explanatory_and_code_questions_about_files_do_not_need_outputs(self) -> None:
+        prompts = (
+            "请解释如何将数据保存到文件。",
+            "请编写一个函数，将字典写入 JSON 文件。",
+            "请总结生成文件时设置权限的最佳实践。",
+            "Please explain how to save a file in Python.",
+            "请说明 output file 的含义。",
+            "请解释 output file 是什么。",
+            "Please write a function to save a file in Python.",
+            "What does output file mean?",
+            "How do I write a file in Python?",
+            "Please summarize best practices for setting permissions when saving files.",
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                report = CompletionGate().check(
+                    prompt=prompt,
+                    answer="这是解释性回答。",
+                    outputs=[],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertTrue(report.passed, report)
+
+    def test_descriptive_text_and_output_directories_do_not_corrupt_paths(self) -> None:
+        cases = (
+            ("请生成PDF格式的报告 final.pdf。", "final.pdf"),
+            ("请生成一份销售分析报告 report.docx。", "report.docx"),
+            ("请生成 HTML 页面 index.html。", "index.html"),
+            ("请生成 output/final report.txt。", "output/final report.txt"),
+            (
+                "Please write the report to output/final report.txt.",
+                "output/final report.txt",
+            ),
+            ("请生成 output 目录下的 report.txt。", "output/report.txt"),
+        )
+        for prompt, relative in cases:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(required_output_paths(prompt), (relative,))
+
+                missing = CompletionGate().check(
+                    prompt=prompt,
+                    answer="完成",
+                    outputs=[],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertFalse(missing.passed, missing)
+
+                target = self.cwd / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("ok", encoding="utf-8")
+                passed = CompletionGate().check(
+                    prompt=prompt,
+                    answer="完成",
+                    outputs=[{"path": relative, "content": "结果"}],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertTrue(passed.passed, passed)
 
     def test_existing_relative_output_passes_gate(self) -> None:
         (self.cwd / "answer.txt").write_text("ok", encoding="utf-8")
