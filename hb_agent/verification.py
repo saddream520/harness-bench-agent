@@ -166,6 +166,7 @@ class VerifierResult:
 @dataclass(frozen=True)
 class GateReport:
     results: tuple[VerifierResult, ...]
+    explicit_status: str | None = None
 
     @property
     def active(self) -> bool:
@@ -177,7 +178,12 @@ class GateReport:
 
     @property
     def partial(self) -> bool:
-        return any(result.status == "partial" for result in self.results)
+        # An explicit finish(status="partial") is a statement about the answer
+        # itself, not a per-verifier outcome.  It must remain partial even when
+        # no domain verifier applies (or every applicable verifier passes).
+        return self.explicit_status == "partial" or any(
+            result.status == "partial" for result in self.results
+        )
 
     @property
     def allow_commitment_review(self) -> bool:
@@ -309,7 +315,10 @@ class VerifierRegistry:
                     result.details,
                 )
             results.append(result)
-        return GateReport(tuple(results))
+        return GateReport(
+            tuple(results),
+            explicit_status=normalize_finish_status(context.status),
+        )
 
     @staticmethod
     def _log_internal_error(phase: str, name: str, exc: BaseException) -> None:

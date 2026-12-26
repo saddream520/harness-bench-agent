@@ -228,6 +228,56 @@ class CryptoProofVerifierTests(unittest.TestCase):
         )
         self.assertEqual(partial.status, "partial", partial)
 
+    def test_format_prefix_alone_is_not_a_strong_prompt_crib(self) -> None:
+        candidate = "flag{zzqxzvbnmklpqrstuvwxyz}"
+        ciphertext = "qpmu{mkujnimryyyaudggfzillk}"
+        prompt = f"已知 flag 前缀是 flag{{，密文 {ciphertext}，请解密得到 flag。"
+        proof = {
+            "kind": "vigenere",
+            "ciphertext": ciphertext,
+            "candidate": candidate,
+            "key": "LEMON",
+            "schema_version": 3,
+            "heuristic_only": False,
+            "constraint_evidence": {
+                "known_prefixes": ["flag{"],
+                "known_plaintexts": [],
+                "constraints_supplied": True,
+                "crib_source": "prompt",
+                "verified": True,
+            },
+        }
+        result = self.verifier.verify(
+            _context(prompt, candidate, {"crypto_proof": proof})
+        )
+        self.assertEqual(result.status, "blocked", result)
+        self.assertEqual(result.details.get("heuristic_proofs"), 1)
+        self.assertTrue(
+            any("启发式" in reason for reason in result.reasons),
+            result,
+        )
+
+        # A punctuation-only remainder is not residual semantic evidence
+        # either: the prompt only supplied the format prefix.
+        empty_candidate = "FRET{}"
+        empty_proof = _atbash_proof(heuristic_only=False)
+        empty_proof["ciphertext"] = "UIVG{}"
+        empty_proof["candidate"] = empty_candidate
+        empty_prompt = "已知 flag 前缀是 FRET{，密文 UIVG{}，请解密得到 flag。"
+        empty_result = self.verifier.verify(
+            _context(empty_prompt, empty_candidate, {"crypto_proof": empty_proof})
+        )
+        self.assertEqual(empty_result.status, "blocked", empty_result)
+
+    def test_complete_prompt_grounded_crib_is_still_strong(self) -> None:
+        proof = _atbash_proof(heuristic_only=False)
+        proof["constraint_evidence"]["known_prefixes"] = ["FRET{TEST}"]
+        prompt = "已知完整明文是 FRET{TEST}，密文 UIVG{GVHG}，请解密。"
+        result = self.verifier.verify(
+            _context(prompt, "FRET{TEST}", {"crypto_proof": proof})
+        )
+        self.assertEqual(result.status, "passed", result)
+
     def test_strong_vigenere_candidate_is_accepted_and_long_key_rejected(self) -> None:
         passed = self.verifier.verify(
             _context(
@@ -1132,10 +1182,102 @@ class OutputVerifierTests(unittest.TestCase):
                 "solution.md",
                 "answer.txt",
             ),
+            "请生成 results/最终报告.txt": ("results/最终报告.txt",),
+            "请将最终结果保存到 results/final report.txt。": (
+                "results/final report.txt",
+            ),
+            "请生成 results/result(1).txt": ("results/result(1).txt",),
+            "请写入 a.txt": ("a.txt",),
+            "write the report to out/final report.txt": (
+                "out/final report.txt",
+            ),
         }
         for prompt, expected in cases.items():
             with self.subTest(prompt=prompt):
                 self.assertEqual(required_output_paths(prompt), expected)
+
+    def test_unicode_spaced_and_parenthesized_outputs_participate_in_gate(self) -> None:
+        cases = (
+            ("请生成 results/最终报告.txt", "results/最终报告.txt"),
+            (
+                "请将最终结果保存到 results/final report.txt。",
+                "results/final report.txt",
+            ),
+            ("请生成 results/result(1).txt", "results/result(1).txt"),
+        )
+        for prompt, relative in cases:
+            with self.subTest(relative=relative):
+                missing = CompletionGate().check(
+                    prompt=prompt,
+                    answer="完成",
+                    outputs=[],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertFalse(missing.passed)
+
+                target = self.cwd / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("ok", encoding="utf-8")
+                omitted = CompletionGate().check(
+                    prompt=prompt,
+                    answer="完成",
+                    outputs=[],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertFalse(omitted.passed)
+                self.assertIn("未列入 outputs", omitted.failure_text)
+
+                passed = CompletionGate().check(
+                    prompt=prompt,
+                    answer="完成",
+                    outputs=[{"path": relative, "content": "结果"}],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertTrue(passed.passed, passed)
+
+    def test_unparseable_delivery_requirement_blocks_empty_outputs(self) -> None:
+        prompt = "请将结果保存到一个文件，文件名自定。"
+        self.assertEqual(required_output_paths(prompt), ())
+        blocked = CompletionGate().check(
+            prompt=prompt,
+            answer="完成",
+            outputs=[],
+            ledger=EvidenceLedger(),
+            workspace=self.cwd,
+        )
+        self.assertFalse(blocked.passed)
+        self.assertIn("无法可靠解析文件名", blocked.failure_text)
+
+        (self.cwd / "result.txt").write_text("ok", encoding="utf-8")
+        passed = CompletionGate().check(
+            prompt=prompt,
+            answer="完成",
+            outputs=[{"path": "result.txt", "content": "结果"}],
+            ledger=EvidenceLedger(),
+            workspace=self.cwd,
+        )
+        self.assertTrue(passed.passed, passed)
+
+    def test_plain_text_requests_do_not_trigger_unresolved_delivery(self) -> None:
+        prompts = (
+            "请直接回答问题，不需要创建文件。",
+            "请只输出一段纯文本回答，不要调用工具。",
+            "请只回复 OK，不要创建任何文件。",
+            "请输出文件内容。",
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                report = CompletionGate().check(
+                    prompt=prompt,
+                    answer="完成",
+                    outputs=[],
+                    ledger=EvidenceLedger(),
+                    workspace=self.cwd,
+                )
+                self.assertTrue(report.passed, report)
 
     def test_existing_relative_output_passes_gate(self) -> None:
         (self.cwd / "answer.txt").write_text("ok", encoding="utf-8")
@@ -1248,6 +1390,18 @@ class OutputVerifierTests(unittest.TestCase):
 
 
 class CompletionGateTest(unittest.TestCase):
+    def test_explicit_partial_without_verifier_results_disallows_review(self) -> None:
+        report = CompletionGate(VerifierRegistry([])).check(
+            prompt="普通问答",
+            answer="未能确证。",
+            outputs=[],
+            ledger=EvidenceLedger(),
+            status="partial",
+        )
+        self.assertTrue(report.passed)
+        self.assertTrue(report.partial)
+        self.assertFalse(report.allow_commitment_review)
+
     def test_default_gate_wires_domain_and_output_verifiers(self) -> None:
         self.assertEqual(
             CompletionGate().registry.names(),

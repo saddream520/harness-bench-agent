@@ -437,7 +437,16 @@ class Agent:
             self._guard,
         )
 
-    def _apply_commitment_review(self, answer_text: str) -> str:
+    def _apply_commitment_review(
+        self,
+        answer_text: str,
+        status: Any = None,
+    ) -> str:
+        # An explicit partial is a deliberate, limited answer.  Evidence
+        # arbitration must not launch a second no-tool LLM call that can turn
+        # it into an unverified confident conclusion.
+        if normalize_finish_status(status) == "partial":
+            return answer_text
         if self._commitment_reviewed or not commitment_review_enabled():
             return answer_text
         if not answer_needs_commitment_review(answer_text):
@@ -617,7 +626,7 @@ class Agent:
             }
             raise FinishGateRejected(report)
         if allow_review and report.allow_commitment_review:
-            reviewed = self._apply_commitment_review(answer_text)
+            reviewed = self._apply_commitment_review(answer_text, status=status)
             if reviewed != answer_text:
                 reviewed_report = self._completion_report(
                     reviewed,

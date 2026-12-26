@@ -189,6 +189,66 @@ _NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PATH_LEADIN_PATTERNS = (
+    re.compile(r"^[\s:：=＝,，@#`'\"“”‘’「」『』【】《》()（）\[\]{}<>—\-]+"),
+    re.compile(
+        r"^(?:名为|命名为|叫做|叫|名称为|名字为|标题为|题为|"
+        r"文件名为|文件名是|文件名称是|文件路径为|文件路径是|"
+        r"输出文件名为|输出文件为|路径为|路径是|"
+        r"为|是|到|至|一个|一份|一张|一条|个|份|张|条|"
+        r")\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:the|a|an|is|are|be|named|called|name|to|as|at|into)"
+        r"(?=\s|[:：=])",
+        re.IGNORECASE,
+    ),
+    # "write the report to out/final report.txt": after the leading article
+    # and connective are removed, a narrative phrase may still precede the
+    # path.  Only cut at a connector followed by whitespace, so ordinary
+    # filenames such as "at.txt" or "to-do.txt" are not damaged.
+    re.compile(r"^.*?\b(?:to|into|as|at|named|called)\s+", re.IGNORECASE),
+    re.compile(r"^(?:文件|file)(?=\s|[:：])", re.IGNORECASE),
+)
+
+_MARKED_PATH_RE = re.compile(
+    rf"(?P<path>[^\r\n。！？!?；;，,]+?\.{_EXT})(?![\w])",
+    re.IGNORECASE,
+)
+
+_FILE_NOUN_HINT_RE = re.compile(
+    r"(?:文件(?:名|路径|名称)?|file(?:name| name| path)?)"
+    r"(?=\s|[:：=]|为|是|as\b|to\b)"
+    r"\s*(?:为|是|as|to|[:：=])?\s*",
+    re.IGNORECASE,
+)
+
+_UNRESOLVED_OUTPUT_RE = (
+    re.compile(
+        r"(?:保存到|保存至|保存成|保存为|保存在|另存为|"
+        r"写入到|写入至|写到|写进|写入|输出到|输出至|输出为|"
+        r"导出到|导出至|导出为|存到|存为|存放|放到|放在|存入|转存)"
+        r"[^。！？!?\n]{0,24}?"
+        r"(?:文件|文件路径|文件名|目录|文件夹|路径|磁盘|本地|工作目录)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:生成|创建|制作|建立|交付|提交|产出|编写|写出)"
+        r"[^。！？!?\n]{0,24}?"
+        r"(?:文件|文件路径|文件名|目录|文件夹|路径|磁盘|工作目录)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:save|saved|write|written|output|export|deliver|submit|"
+        r"create|generate|produce)"
+        r"[^.!?\n]{0,36}?"
+        r"\b(?:file|filename|file name|path|directory|folder|disk|"
+        r"deliverable|deliverables)\b",
+        re.IGNORECASE,
+    ),
+)
+
 
 def _clean_path_token(value: str) -> str:
     cleaned = value.strip().strip("`'\"“”‘’「」『』")
@@ -216,6 +276,104 @@ def _file_spans(text: str) -> list[tuple[int, int, str]]:
             continue
         spans.append((start, end, path))
     return spans
+
+
+def _strip_path_leadin(value: str) -> str:
+    stripped = value
+    while True:
+        previous = stripped
+        for pattern in _PATH_LEADIN_PATTERNS:
+            stripped = pattern.sub("", stripped, count=1)
+        if stripped == previous:
+            return stripped
+
+
+def _marker_adjacent_file_spans(
+    text: str,
+    events: list[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    """Recover full paths after output markers without restricting them to ASCII.
+
+    The legacy bare pattern only accepts ASCII path segments and therefore
+    truncates paths such as ``results/final report.txt`` or fails entirely on
+    ``results/最终报告.txt``.  Output markers already tell us that the following
+    sentence region is intended to name a deliverable, so parse the path from
+    that region up to the next marker/sentence boundary.
+    """
+    output_events = [event for event in events if event[2] == "output"]
+    if not output_events:
+        return []
+    # At the same start position, prefer the most specific marker (for example
+    # 保存到 over 保存, or 输出文件名 over 输出).
+    specific_events = [
+        event
+        for event in output_events
+        if not any(
+            other[0] <= event[0]
+            and other[1] >= event[1]
+            and (other[0], other[1]) != (event[0], event[1])
+            for other in output_events
+        )
+    ]
+    event_starts = sorted({event[0] for event in events})
+    spans: list[tuple[int, int, str]] = []
+    for start, end, _kind in specific_events:
+        if _output_marker_is_negated(text, start):
+            continue
+        limit = len(text)
+        for next_start in event_starts:
+            if next_start >= end:
+                limit = min(limit, next_start)
+                break
+        tail = text[end:limit]
+        sentence_end = re.search(r"[\r\n。！？!?；;]", tail)
+        if sentence_end:
+            tail = tail[:sentence_end.start()]
+        cleaned_tail = _strip_path_leadin(tail)
+        if not cleaned_tail:
+            continue
+        offset = len(tail) - len(cleaned_tail)
+        # Descriptive phrases such as "一个销售数据 Excel 文件 sales.xlsx"
+        # or "a plain text file report.txt" appear after a generic verb.
+        # The deliverable path starts after the file noun hint.
+        hints = list(_FILE_NOUN_HINT_RE.finditer(cleaned_tail))
+        if hints:
+            hint = hints[-1]
+            if 0 < hint.end() < len(cleaned_tail):
+                offset += hint.end()
+                cleaned_tail = cleaned_tail[hint.end():]
+        match = _MARKED_PATH_RE.match(cleaned_tail)
+        if not match:
+            continue
+        raw = match.group("path")
+        path = _clean_path_token(raw)
+        if not path:
+            continue
+        context = text[max(0, start - 8):start].lower()
+        if "://" in path or path.lower().startswith("www.") or "://" in context:
+            continue
+        spans.append((end + offset + match.start("path"), end + offset + match.end("path"), path))
+    return spans
+
+
+def _merge_file_spans(
+    spans: list[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    """Keep the widest non-overlapping span at each path location.
+
+    For ``results/final report.txt`` the old regex finds only the tail
+    ``report.txt``; once the full path is recovered the shorter, contained
+    match must not appear as a second required deliverable.
+    """
+    kept: list[tuple[int, int, str]] = []
+    for span in sorted(spans, key=lambda item: (item[0], -(item[1] - item[0]))):
+        if any(
+            existing_start <= span[0] and span[1] <= existing_end
+            for existing_start, existing_end, _ in kept
+        ):
+            continue
+        kept.append(span)
+    return kept
 
 
 def _marker_pattern(marker: str) -> re.Pattern[str]:
@@ -252,10 +410,13 @@ def _output_marker_is_negated(text: str, start: int) -> bool:
 def required_output_paths(prompt: str) -> tuple[str, ...]:
     """Extract files the prompt explicitly asks the agent to create/deliver."""
     text = prompt or ""
-    spans = _file_spans(text)
+    base_spans = _file_spans(text)
+    events = _marker_events(text, base_spans)
+    spans = _merge_file_spans(
+        base_spans + _marker_adjacent_file_spans(text, events)
+    )
     if not spans:
         return ()
-    events = _marker_events(text, spans)
     required: list[str] = []
     seen: set[str] = set()
     for file_start, _file_end, raw in spans:
@@ -297,6 +458,17 @@ def required_output_paths(prompt: str) -> tuple[str, ...]:
         seen.add(key)
         required.append(raw)
     return tuple(required)
+
+
+def _output_requirement_unresolved(prompt: str) -> bool:
+    """Whether the prompt asks for a file but no parseable path was found."""
+    text = prompt or ""
+    for pattern in _UNRESOLVED_OUTPUT_RE:
+        for match in pattern.finditer(text):
+            if _output_marker_is_negated(text, match.start()):
+                continue
+            return True
+    return False
 
 
 def _is_absolute_or_drive(raw: str) -> bool:
@@ -352,13 +524,20 @@ class OutputVerifier:
     name = "outputs"
 
     def applies(self, context: VerificationContext) -> bool:
-        return bool(context.outputs) or bool(
-            required_output_paths(context.prompt or "")
+        prompt = context.prompt or ""
+        return (
+            bool(context.outputs)
+            or bool(required_output_paths(prompt))
+            or _output_requirement_unresolved(prompt)
         )
 
     def verify(self, context: VerificationContext) -> VerifierResult:
         workspace_value = context.workspace
-        required = required_output_paths(context.prompt or "")
+        prompt = context.prompt or ""
+        required = required_output_paths(prompt)
+        unresolved_requirement = (
+            not required and _output_requirement_unresolved(prompt)
+        )
         if workspace_value is None:
             return VerifierResult(
                 self.name,
@@ -376,6 +555,12 @@ class OutputVerifier:
                 self.name,
                 "blocked",
                 ("outputs 必须是数组",),
+            )
+        if unresolved_requirement and not outputs:
+            errors.append(
+                "题目明确要求生成、保存或交付文件，但无法可靠解析文件名；"
+                "不能只把答案写在 answer 中并让 outputs 为空。请实际生成文件，"
+                "并在 outputs 中列出相对工作目录的交付文件路径。"
             )
         if len(outputs) > MAX_OUTPUTS:
             errors.append(

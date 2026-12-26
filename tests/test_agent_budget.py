@@ -527,6 +527,24 @@ class AgentCommitmentReviewTests(unittest.TestCase):
             ],
         }
 
+    @staticmethod
+    def _hedged_partial_finish() -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                _tool_call(
+                    "finish",
+                    {
+                        "answer": "未能确证。现有资料只提到一名大一在校生。",
+                        "outputs": [],
+                        "status": "partial",
+                    },
+                    "call_finish_partial",
+                )
+            ],
+        }
+
     def test_hedged_finish_is_reviewed_and_committed(self) -> None:
         review = {
             "role": "assistant",
@@ -553,6 +571,29 @@ class AgentCommitmentReviewTests(unittest.TestCase):
             llm.calls[1]["messages"][-1]["content"],
         )
         self.assertTrue(any("证据仲裁" in message for message in self.logs))
+
+    def test_explicit_partial_finish_is_not_rewritten_by_commitment_review(self) -> None:
+        review = {
+            "role": "assistant",
+            "content": json.dumps(
+                {
+                    "decision": "commit",
+                    "answer": "这是没有证据的确定结论。",
+                    "reason": "test",
+                },
+                ensure_ascii=False,
+            ),
+        }
+        llm = _FakeLLM(self.clock, [self._hedged_partial_finish(), review])
+        agent = self._agent(llm)
+        result = agent.run()
+        self.assertEqual(
+            result["answer"],
+            "未能确证。现有资料只提到一名大一在校生。",
+        )
+        self.assertEqual(len(llm.calls), 1)
+        self.assertNotIn("没有证据的确定结论", result["answer"])
+        self.assertEqual(agent._captured.get("status"), "partial")
 
     def test_non_hedged_finish_skips_review(self) -> None:
         finish = {

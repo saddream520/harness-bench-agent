@@ -185,7 +185,15 @@ class CryptoKitTests(unittest.TestCase):
             outputs=(),
             ledger=ledger,
         )
-        self.assertTrue(report.passed, report)
+        # A format prefix plus hex/reverse can replay the bytes, but no
+        # independent semantic evidence supports the long gibberish payload.
+        # It must remain a heuristic candidate rather than an exact answer.
+        self.assertFalse(report.passed, report)
+        self.assertTrue(
+            any(result.status == "blocked" for result in report.results),
+            report,
+        )
+        self.assertIn("启发式", report.failure_text)
 
     def test_pure_encoding_chain_is_mechanical_replay(self) -> None:
         kit = self.kit
