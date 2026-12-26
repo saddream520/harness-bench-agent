@@ -27,3 +27,17 @@ hb-agent.exe
 /dice.png
 /img.png
 /weibo_hot_*.txt
+
+# Local runtime traces, benchmark task data and ad-hoc debugging artifacts
+/hb_agent_traces/
+/hb_trace_*.jsonl
+/crypto_tasks/
+/*.npy
+/ct*.bin
+/ct*.txt
+/decrypt_result.json
+/plaintext.txt
+/proof.json
+/solve.py
+/answer.txt
+.env

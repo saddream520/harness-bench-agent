@@ -156,7 +156,7 @@ python -m pip install -e ".[office]" -c requirements.lock
 python -m unittest discover -s tests -t . -v
 ```
 
-当前测试集共 311 个测试，覆盖时间 profile/密码任务自动延长/工具子预算继承/强制收尾、软收尾缓冲/强制收尾修复轮/fallback 保留未验证候选、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、完成门/证据账本/Verifier 注册表、真实 Toolbox 端到端密码验收回放、7D 同一密文多候选的 proof 回归、跨步骤重复调用与无进展保护、密码 proof 独立重放（含 substitution/XOR/RSA proof）与题目显式约束、纯确定性编码链机械重放与歧义变换边界、盲解强验证（双向重放/非平凡参数/独立英文语义质量）、finish 状态字段与验收器内部异常降级、题面指定交付文件与 outputs 路径验收、加密算法分类与启发式适用边界、单表替换 quadgram 求解与短文本失败样例、`research` 中英文数值冲突完成门、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、本地技能元数据/懒加载/资源访问保护、connector 清单发现/显式启用/工具冲突检查、内置 `cryptanalysis` 技能与 `crypto_kit` 工具集、结构化线索提取、编码指纹、有界多层递归解码、已知明文优先与候选重放验证、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
+当前测试集共 331 个测试，覆盖时间 profile/密码任务自动延长/工具子预算继承/强制收尾、软收尾缓冲/强制收尾修复轮/fallback 保留未验证候选、上下文预算/压缩/超限恢复、证据仲裁与结论承诺、完成门/证据账本/Verifier 注册表、真实 Toolbox 端到端密码验收回放、7D 同一密文多候选的 proof 回归、跨步骤重复调用与无进展保护、密码 proof 独立重放（含 substitution/XOR/RSA proof）与题目显式约束、纯确定性编码链机械重放与歧义变换边界、盲解强验证（双向重放/非平凡参数/独立英文语义质量）、finish 状态字段与验收器内部异常降级、题面指定交付文件与 outputs 路径验收、加密算法分类与启发式适用边界、单表替换 quadgram 求解与短文本失败样例、`research` 中英文数值冲突完成门、工具缓存与按参数隔离的失败冷却、JSON 工具输出预算裁剪、Wayback 快照时间戳校验、trace 隔离、Runner 轨迹目录保护与仅 `finish` 的强制收尾、搜索/抓取 provider 分层与错误码、数值证据绑定与来源冲突、结构化观测与字段校验、检索规划与低相关过滤、Tavily 搜索接入与 provider 预检、平台快路径、通用平台 `find` 适配、由注册表生成的平台能力/提示词/工具 schema、显式运行时装配与依赖注入、动态工具契约与未知工具拒绝、本地技能元数据/懒加载/资源访问保护、connector 清单发现/显式启用/工具冲突检查、内置 `cryptanalysis` 技能与 `crypto_kit` 工具集、结构化线索提取、编码指纹、有界多层递归解码、已知明文优先与候选重放验证、历史统计推导以及独立历史证据收集接口等；应全部通过（`OK`）。
 
 运行端到端自测（自动启动 mock 网关并在临时目录执行 Agent）：
 
@@ -243,9 +243,9 @@ python -m hb_agent --baseurl "https://<模型网关>/v1" --key "<临时凭据>" 
 
 `run_bench.ps1` 默认在启动评测前做一次 **Tavily 最小搜索预检**：脚本依次从当前进程、用户级、机器级环境变量中读取 `TAVILY_API_KEY` / `HB_TAVILY_API_KEY`（值不显示），再调用 `scripts/check_providers.py`。若 Key 缺失/返回 401/403/429/432/433，或网络不可用，脚本会立即停止，避免整场评测在降级搜索源上跑完；`-DryRun` 不发起网络预检。确需在未配置 Tavily 时运行可显式加 `-SkipProviderCheck`，但此时会回到免费搜索源，成绩不能当作完整搜索能力。更新 User 级 Key 后，如果当前终端或 DSH 仍持有旧进程变量，需要重启它们或新开终端。
 
-Windows 上 `harness-bench` 需要以 Medium 完整性运行。在 DSH 的 `workspace-write` 受限会话里，进程是 Low Mandatory Level，Windows 会拒绝 `harness-bench` 读取 WMI 设备标识和写入 `%USERPROFILE%\.harness-bench\runner\tmp`。脚本会在预检前直接说明原因并退出，不发起评测；此时请把本会话切换到「完全权限」（`danger-full-access`），或在普通 Windows PowerShell 中运行。在非受限会话中，如果工作区、[harness-bench.exe](</F:/ai_class_agent/harness-bench.exe>) 或 [hb-agent.exe](</F:/ai_class_agent/hb-agent.exe>) 带有继承来的 Low 标签，脚本会自动修复为 Medium；受限会话中的 `-DryRun` 只预览路径和命令，不会修改标签或启动评测。
+Windows 上 `harness-bench` 需要以 Medium 完整性运行。在 DSH 的 `workspace-write` 受限会话里，进程是 Low Mandatory Level，Windows 会拒绝 `harness-bench` 读取 WMI 设备标识和写入 `%USERPROFILE%\.harness-bench\runner\tmp`。脚本会在预检前直接说明原因并退出，不发起评测；此时请把本会话切换到「完全权限」（`danger-full-access`），或在普通 Windows PowerShell 中运行。在非受限会话中，如果工作区、`harness-bench.exe` 或 `hb-agent.exe` 带有继承来的 Low 标签，脚本会自动修复为 Medium；受限会话中的 `-DryRun` 只预览路径和命令，不会修改标签或启动评测。
 
-不要直接在 `F:\ai_class_agent` 目录执行 `harness-bench run`：历史 trace、`题目调用轨迹` 等评测残留会出现在 Agent 工作目录里，既影响行为也违反隔离要求。
+不要直接在 `C:\path\to\ai_class_agent` 目录执行 `harness-bench run`：历史 trace、`题目调用轨迹` 等评测残留会出现在 Agent 工作目录里，既影响行为也违反隔离要求。
 
 `harness-bench list` 当前显示两个数据集：`websearch-bench@v2 · WebSearch Bench · 15 题 · accuracy@1` 和 `websearch-bench@v1 · WebSearch Bench · 5 题 · accuracy@1`；隔离脚本默认使用 v2，需要回测 v1 时加 `-DataId "websearch-bench@v1"`。登录需要平台地址和平台个人页中的私有 User ID。真实评测时，Harness 会自己调用 Agent，并传入平台分配的 `--baseurl`、`--key` 和任务 prompt。不要把 mock 地址、真实 key 或账号信息写进代码或仓库。真实 `login` / `run` 使用本机 Harness runner 建立的使用者会话；会话凭据不写入仓库。
 
